@@ -207,31 +207,33 @@ def _pv_entry(data: dict[str, Any], index: int) -> dict[str, Any] | None:
 
 
 def pv(index: int, default: Any = None) -> Callable[[dict], Any]:
-    """Read the power of PV port ``index`` (0-based).
+    """Read the power of PV port ``index`` (0-based) from ``device/state``.
 
-    ``quick/state`` is the 1 s topic and a micro inverter puts the same per port
-    readings there as ``pv1_p`` / ``pv2_p`` (``pvs[].p`` in ``device/state`` is
-    the identical number, only published every 5 minutes).  The 1 s value
-    therefore wins whenever present, which is what makes the Device tab's power
-    flow card and the port gauges move in step with the System tab instead of
-    lagging by up to five minutes.
+    A micro inverter publishes the per-port power twice: as ``pv<n>_p`` on the
+    1 s ``quick/state`` topic and as ``pvs[].p`` in the 5 min ``device/state``
+    frame.  The two carry the identical number, so which one is read decides the
+    *cadence* of everything built on this entity and nothing else.
 
-    ``pPv<n>`` is accepted as an alias: that is how the protocol document spells
-    the field, and accepting both means a unit that ever emits either spelling
-    still gets the fast reading.
+    This reads ``pvs[].p`` **only**.  The 1 s copy was preferred here for a
+    while, and the price was a Device tab whose PV node re-rendered every second
+    while every other number on that page - the port gauges, the energy
+    counters, the history curve printed directly below the diagram - came from
+    the 5 min frame.  The diagram therefore disagreed with the card underneath
+    it for every second between two frames, which is what 「和下面的卡片在显示
+    方面对齐」 reports.
 
-    A storage unit has no ``pv<n>_p`` fields at all, so it falls straight
-    through to ``pvs[]`` and keeps its previous behaviour.
+    That is a deliberate trade of latency for coherence.  A 5 min frame is up to
+    five minutes old, but it is the frame the rest of the dashboard is built
+    from, so the diagram stops being the odd one out: the power flow node, the
+    gauges and the curve now step in the same instant, and a step is what the
+    vendor app shows as well.  A unit that is still reporting makes this
+    indistinguishable from the fast path except in how often it can change.
+
+    A storage unit has no per-port power at all; it leaves ``pvs[]`` out and
+    gets ``default``, exactly as before.
     """
-    port = index + 1
-    live_fields = (f"pv{port}_p", f"pPv{port}")
 
     def _fn(data: dict[str, Any]) -> Any:
-        live = _payload(data, SRC_QUICK)
-        for field in live_fields:
-            value = live.get(field)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return value
         entry = _pv_entry(data, index)
         return default if entry is None else entry.get("p", default)
 
@@ -239,27 +241,41 @@ def pv(index: int, default: Any = None) -> Callable[[dict], Any]:
 
 
 def grid_port(default: Any = None) -> Callable[[dict], Any]:
-    """Read the micro inverter's own AC output from the 1 s topic.
+    """Read the micro inverter's own AC output from ``device/state``.
 
-    The unit reports it as ``grid_on_p`` and repeats it as ``grid[0].p`` in the
-    5 min ``device/state``.  Reading the slow copy made the 并网端口 node trail
-    the System tab by up to five minutes, and it was frequently ``unknown`` for
-    the first minutes after a reboot, which printed a dash on the diagram.
+    The unit reports it as ``grid[0].p`` in the 5 min frame and repeats the same
+    number as ``grid_on_p`` on the 1 s ``quick/state`` topic.  Reading the *slow*
+    copy is the deliberate choice, for one reason: the 并网端口 node sits beside
+    the PV node on the same schematic, and the PV entities read ``pvs[].p`` from
+    that same 5 min frame.  Sourcing this one from the 1 s topic made the two
+    halves of one drawing run on two different clocks - the AC node moving every
+    second against a PV node that only stepped with the frame - which reads as
+    the two nodes being out of step with each other rather than merely delayed.
 
-    ``pAc`` is accepted as an alias (the spelling used by the protocol
-    document).  ``grid[0].p`` stays as the last resort so an older firmware that
-    sends neither field still gets a reading.
+    The fast copy also used to fix a real problem, and that is worth stating so
+    it is not reintroduced blindly: ``grid[0].p`` is frequently ``unknown`` for
+    the first minutes after a reboot, which printed a dash on the diagram.  The
+    1 s field fills that gap on a fresh boot.  Losing a reading for a few minutes
+    once after a restart is a smaller fault than a drawing whose two nodes
+    disagree, so the slow source is used and a dash is allowed to show.
+
+    ``pAc`` is the spelling used by the protocol document; ``grid_on_p`` the one
+    the firmware emits.  Both are read from ``quick/state`` only as the last
+    resort, i.e. when the 5 min frame carries no ``grid`` array at all - an
+    older firmware - so the fast path can never again become the normal path.
     """
-    quick_fields = ("grid_on_p", "pAc")
     slow = grid(0, "p", default)
 
     def _fn(data: dict[str, Any]) -> Any:
+        value = slow(data)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return value
         live = _payload(data, SRC_QUICK)
-        for field in quick_fields:
-            value = live.get(field)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return value
-        return slow(data)
+        for field in ("grid_on_p", "pAc"):
+            fast = live.get(field)
+            if isinstance(fast, (int, float)) and not isinstance(fast, bool):
+                return fast
+        return default
 
     return _fn
 
@@ -340,27 +356,21 @@ def _pv_power_sum(data: dict[str, Any]) -> Any:
 
     ``None`` when nothing reports a value at all, so the sensor stays ``unknown``
     instead of claiming a hard ``0`` for a unit that has not spoken yet.
+
+    **Only the 5 min ``pvs[]`` array is read.**  The identical numbers also
+    travel on the 1 s ``quick/state`` topic as ``pv<n>_p``, and reading those
+    first (as this did) made the total outrun every other figure on the same
+    page: the port gauges and the history curve print ``pvs[].p`` from the 5 min
+    frame, so for four minutes and fifty-nine seconds out of every five the
+    Device tab's diagram and the card below it disagreed.  Reading one source
+    makes them step together, at the cost of that step being up to five minutes
+    behind the unit - which is the cadence the rest of the dashboard already has.
     """
-    live = _payload(data, SRC_QUICK)
-    total = None
-    for port in range(1, PV_COUNT_MAX + 1):
-        value = live.get(f"pv{port}_p")
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            value = live.get(f"pPv{port}")
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            continue
-        total = value if total is None else total + value
-
-    if total is not None:
-        return total
-
-    # No 1 s reading (an older firmware, or a payload that has not arrived
-    # yet): fall back to the 5 min ``pvs[]`` array, which carries the identical
-    # numbers one entry per port.
     items = _payload(data, SRC_DEVICE).get("pvs")
     if not isinstance(items, list):
         return None
 
+    total = None
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -1151,6 +1161,10 @@ async def async_setup_entry(
         entities.append(HoymilesPlantTodaySensor(coordinator, dev_id))
         # ... and its lifetime sibling, for the same reason.
         entities.append(HoymilesPlantEnergyTotalSensor(coordinator, dev_id))
+        # The installation's live PV power.  Same reason as the two above: the
+        # number the System tab's power flow node shows is a property of the
+        # roof, not of the unit that happens to be the master.
+        entities.append(HoymilesPlantPowerSensor(coordinator, dev_id))
         return entities
 
     def _stale() -> set[str]:
@@ -1607,3 +1621,106 @@ def _inverter_coordinators(
             continue
         found.append((dev_id, coordinator))
     return found
+
+
+class HoymilesPlantPowerSensor(CoordinatorEntity[HoymilesCoordinator], SensorEntity):
+    """The installation's **live** PV power, summed over every unit.
+
+    The two plant energy sensors above exist because the firmware answers "how
+    much has the roof made" one unit at a time.  The same is true of the
+    instantaneous figure, and for the System tab it is what the 光伏 node on the
+    power flow diagram prints: on the test installation the master reports
+    358 W while the six units together are making more, so the node used to show
+    only the master's share without saying so.
+
+    **What it is not.**  It is not the master's ``sys_pv_p``.  That field is the
+    master's own DC input, so using it as a plant total is exactly the error
+    this entity removes.  It is also not ``sum(system_pv_power)``: a slave has no
+    ``system/state`` at all and reports nothing there, so that sum would quietly
+    be the master alone.
+
+    **Cadence.**  Each unit's contribution is read from its ``device/state``
+    frame, the 5 min topic - the same frame behind every other number on that
+    page (the port gauges, the energy counters, the history curve below the
+    diagram).  The 1 s ``quick/state`` copy of the same reading would make this
+    one figure jump while its neighbours held still, and 「和下面的卡片在显示
+    方面对齐」 is the report that follows.  A unit that is reporting makes the two
+    indistinguishable except in how often the value can change.
+
+    The grouping is the one both energy sensors document at length: a master
+    plus every unit that announced ``role: slave`` (protocol §32), because the
+    protocol carries no plant or station identifier.  A unit that is not a
+    master answers with its own figure, which is the truthful answer for a
+    standalone installation.
+    """
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_native_unit_of_measurement = UnitOfPower.WATT
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_name = "Plant PV Power"
+
+    def __init__(self, coordinator: HoymilesCoordinator, dev_id: str) -> None:
+        super().__init__(coordinator)
+        self._dev_id = dev_id
+        self._attr_unique_id = f"{DOMAIN}_{dev_id}_plant_pv_power"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, dev_id)},
+            name=dev_id,
+            manufacturer=MANUFACTURER,
+            model=coordinator.device_model,
+        )
+
+    @property
+    def available(self) -> bool:
+        """Yes while this unit talks; the followers are reported separately."""
+        return self.coordinator.available
+
+    def _members(self) -> list[tuple[str, HoymilesCoordinator]]:
+        """This unit plus every follower, in registry order."""
+        return [
+            (dev_id, other)
+            for dev_id, other in _inverter_coordinators(self.hass)
+            if dev_id == self._dev_id or other.role == ROLE_SLAVE
+        ]
+
+    @property
+    def native_value(self) -> float | None:
+        """``master + followers`` in W, or just this unit when it is not one."""
+        own = _pv_power_sum(self.coordinator.data or {})
+        if self.coordinator.role != ROLE_MASTER:
+            return own
+
+        total: float | None = None
+        for dev_id, other in self._members():
+            value = own if dev_id == self._dev_id else _pv_power_sum(
+                other.data or {}
+            )
+            if value is None:
+                continue
+            total = value if total is None else total + value
+        return total
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Which units were added up, so the number can be checked.
+
+        Same argument as the energy sensors: an aggregate with no parts shown
+        is the kind of figure that gets distrusted.  ``source`` names the topic
+        the parts came from, because that is what decides how often this can
+        change.
+        """
+        parts: dict[str, float] = {}
+        for dev_id, other in self._members():
+            value = _pv_power_sum(other.data or {})
+            if value is not None:
+                parts[dev_id] = value
+        return {
+            "role": self.coordinator.role,
+            "members": sorted(parts),
+            "own": _pv_power_sum(self.coordinator.data or {}),
+            "parts": parts,
+            "grouping": "master + role=slave units",
+            "source": "device/state pvs[].p",
+        }

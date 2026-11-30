@@ -92,14 +92,41 @@ class HoymilesOptionsFlow(OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
+        """Open the *device settings* menu of a micro inverter.
+
+        This flow only ever serves the micro inverter family (PID 1650 / 4160 /
+        4161 / 4162 - see ``config_flow.async_get_options_flow``); the storage
+        family keeps its own TOU wizard untouched.
+
+        A grid-tied micro inverter has no battery, so the time-of-use plan the
+        storage units run (edit a day plan, edit the week plan, read back the
+        current plan) has nothing to act on and is deliberately not offered
+        here; the step implementations are kept in this module so the three
+        entries can be put back without restoring any code.  What is left are
+        the settings that do belong to the device itself - the region its day
+        is measured in, the extra Device-view curves it should draw - plus the
+        EMS mode and the reboot.
+        """
+        return await self.async_step_device(user_input)
+
+    async def async_step_device(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """The menu itself.
+
+        It lives on its own step because a menu is displayed under the id it is
+        shown with, and the flow re-enters the step by that same id: showing
+        ``step_id="device"`` straight from ``async_step_init`` left the wizard
+        pointing at a step no method answered, so opening the gear menu failed
+        with "doesn't support step device".  Keeping the two names in step gives
+        the device family its own menu title without touching the storage
+        family's ``init`` menu.
+        """
         return self.async_show_menu(
-            step_id="init",
+            step_id="device",
             menu_options=[
                 "region",
                 "charts",
-                "day_plan",
-                "week_plan",
-                "get_plan",
                 "set_mode",
                 "reboot",
             ],
