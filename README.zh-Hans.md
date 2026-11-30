@@ -1,92 +1,80 @@
-# Hoymiles Official · Home Assistant 集成 — **BETA（内部测试）**
-
-> [!WARNING]
-> **内部测试版 / 测试通道。** 本仓库仅供研发与测试组使用，**未**上架 HACS，
-> **不**面向终端用户。终端用户请通过 HACS 搜索 **Hoymiles Official** 安装已发布的正式版。
-> 此处的版本可能不稳定、与你的固件不兼容，且可能随时变更，恕不另行通知。
+# Hoymiles Official · Home Assistant 集成
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://hacs.xyz)
 [![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2023.8%2B-41BDF5.svg)](https://www.home-assistant.io)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-把**禾迈微储**接入 Home Assistant，并提供**分时（TOU）充放电计划**的可视化配置界面，
-以及**八张贴合禾迈 App 版式的 Lovelace 卡片**。
+把**禾迈微储**（MS-A2、HiBattery 4020 X / 4020 AC / 1920 AC）和**禾迈微逆**
+（HiFlow 800、HiFlow Pro 1 进 1 / 2 进 2 / 4 进 4）接入 Home Assistant。数据全部留在
+局域网：集成直接用设备已经在用的 MQTT Broker，并自带
+**十张自绘 Lovelace 卡片**和**分时（TOU）计划可视化编辑**。
 
-[English](README.md) · **简体中文**
+**简体中文** · [English](README.md)
 
-| 想了解什么 | 去哪儿 |
+> **这是预览通道。** 新功能先在这里发布，更新可能比正式版更频繁。
+> 需要稳定版请在 HACS 中搜索 **Hoymiles Official** 安装。
+
+| 想了解 | 去哪儿 |
 |---|---|
-| 安装与上手 | 本页 |
-| 每张卡片的完整参数 | **[docs/CARDS.md](docs/CARDS.md)** |
-| MQTT 话题、固件 discovery 补丁、实体清单 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** |
-| 发版 / 仓库维护 | **[DEPLOY.md](DEPLOY.md)** |
+| 安装与使用 | 本页 |
+| 每张卡片的全部参数 | **[docs/CARDS.zh-Hans.md](docs/CARDS.zh-Hans.md)** |
 
 ---
 
-## 特点
+## 能做什么
 
-- **纯 MQTT，不上云。** 集成复用 Home Assistant 自带的 MQTT 集成
-  （`dependencies: ["mqtt"]`）——不需要第二个 Broker、不需要账号、不经过云端，
-  数据全程在局域网内。
-- **直接读设备真实话题。** 实体来自 `quick/state`（1 秒）、`device/state`（5 分钟）、
-  `system/state`（5 分钟），依据《禾迈微储 MQTT 协议开发指南 V0.5.1》。
-- **修掉固件写错的报文，且不用刷固件。** 部分固件发布的 MQTT discovery 报文会被
-  Home Assistant 整条拒绝；集成会实时改写并以 retained 重发。补丁是**幂等**的，
-  固件修好后自动变成空操作。
-- **TOU 计划编辑器。** 配置 `day1`…`day8`、为每个星期指定日计划、下发、再切到
-  `tou_plan` —— 原生 options 向导和可视化卡片两条路都可以。
-- **八张捆绑卡片**，集成启动时自动注册为前端模块，**无需手动添加资源**。
-  全部自绘 SVG，**不依赖 CDN、不依赖第三方卡片**，离线可用。
-- **三语，而且由看的人决定。** 支持英文 / 简体中文 / 德文，切换框只有一个，在
-  Home Assistant 顶部工具栏里（“添加 / 搜索 / 语音 / 编辑”按钮的左侧），所以每个
-  仪表盘的每个视图都能直接看到。选一次**整页卡片一起切换**，选择存在浏览器里，
-  共用墙面板不用去改 Home Assistant 个人资料。**默认英文** —— 卡片不再跟随界面
-  语言。**你自己写**的文字也能跟随 —— 把 `title` / `name` / `label` 写成映射
+- **一切都在本地。** 集成复用 Home Assistant 自带的 MQTT 集成——不需要禾迈云账号，
+  不需要 App，不需要第二个 Broker，数据不出局域网。
+- **添加设备只需点一下。** 集成会列出 Broker 上已经在发布数据的设备，从下拉框里选
+  自己的那台即可，不用手抄编号。
+- **开箱即用的仪表板。** 添加设备时会询问是否生成三页仪表板
+  （System / Device / Control）：实时功率流、按实际电池包数量绘制的电池堆
+  （逐包 SOC 与温度）、今日与历史曲线、能量流桑基图、当前告警。
+- **只显示设备真正支持的功能。** 控制页按设备启动时声明的能力生成，并在设备更换配置后
+  跟着变化；硬件没有的功能就没有对应卡片，不会出现点了没反应的按钮。
+- **分时计划不用猜。** 读取设备上现有的计划，可视化编辑日计划与星期映射后下发。卡片
+  用设备回执判断是否成功，不用再把整周读回来，几秒就能下发完；设备不接受时也会明确
+  提示。
+- **十张捆绑卡片**，集成启动时自动注册为前端模块，**无需手动添加资源**。全部自绘
+  SVG，不依赖 CDN、不依赖第三方卡片，离线可用。
+- **适配现有固件。** 部分固件发布的 discovery 报文会被 Home Assistant 拒收，集成在
+  报文生效时自动修正，不需要升级固件。
+- **三语，而且由看的人决定。** 英文 / 简体中文 / 德文，切换框只有一个，在 Home Assistant
+  顶部工具栏里；选一次整页卡片一起切换，选择记在浏览器里，**默认英文**。你自己写的
+  文字也能跟随——把 `title` / `name` / `label` 写成映射
   （`{en: History, zh: 历史数据, de: Verlauf}`）而不是字符串即可，详见
   [docs/CARDS.zh-Hans.md](docs/CARDS.zh-Hans.md#让自己写的文字也跟随语言)。
-  只有需要把某张卡片钉死语言时才写 `language: en` / `language: zh` / `language: de`。
-
-> Home Assistant 自己的文字（`markdown` 卡片、**视图 / 页签标题**）没有按用户变化的语言，
-> 工具栏切换时也无法改写，所以本集成生成的仪表盘三个页签固定为英文
-> （`System`、`Device`、`Control`）。想换成别的就自己写成双语
-> （`System status / 系统状态`）。另注意：视图一旦写了 `icon`，除非显式加
-> `show_icon_and_title: true`，否则**只会显示图标**。
-> 详见 [docs/CARDS.zh-Hans.md](docs/CARDS.zh-Hans.md#为什么视图页签无法跟随语言)。
-- **诚实的可用性判定。** 设备停止推送 2 分钟内实体转为 `unavailable`，
-  而不是一直展示陈旧值。
+- **诚实的可用性判定。** 设备停止推送 2 分钟内实体转为 `unavailable`，而不是一直展示
+  陈旧值。
 
 ## 兼容性
 
 | 项目 | 要求 |
 |---|---|
-| **Home Assistant** | 2023.8 或更高（已在 `hacs.json` 声明） |
-| **必需集成** | Home Assistant 的 **MQTT** 集成，指向与设备相同的 Broker |
-| **设备** | MS-A2 · HiBattery 4020 X · HiBattery 1920 AC |
-| **固件** | 需在 `homeassistant/` 前缀下发布 MQTT discovery |
-| **Recorder** | 可选 —— 仅历史曲线卡片与桑基图卡片需要 |
+| **Home Assistant** | 2023.8 或更高 |
+| **MQTT 集成** | 必须，指向设备所用的同一个 Broker |
+| **设备** | 微储：MS-A2、HiBattery 4020 X / 4020 AC / 1920 AC；微逆：HiFlow 800、HiFlow Pro 1 进 1 / 2 进 2 / 4 进 4 |
+| **固件** | 在 `homeassistant/` 前缀下发布 MQTT discovery |
+| **Recorder** | 可选——只有历史曲线卡片与能量流桑基图需要 |
 
-> 不同型号上报的数据不同。卡片做了优雅降级：设备从未上报的字段不会渲染出来。
+> 不同型号上报的数据不同。设备没有上报的字段不会创建实体或卡片，而不是永远显示一个
+> 短横线。
 
 ---
 
 ## 安装
 
-> [!IMPORTANT]
-> 这是 **beta** 仓库，**不会**出现在 HACS 搜索里。
-> 必须用下面的地址作为**自定义存储库**手动添加。
-
-### 方式 A：HACS 自定义存储库（测试组使用）
+### HACS 安装（推荐）
 
 1. 打开 **HACS → 集成**
 2. 点右上角 **⋮ → 自定义存储库**
 3. 仓库地址填 `https://github.com/hoymiles-ha/ha_beta`，类别选 **Integration**
 4. 点 **添加**，然后搜索 **Hoymiles Official (Beta)** → **下载**
-5. **完整重启 Home Assistant Core**（不是「重载配置项」）
+5. **重启 Home Assistant**（完整重启，不是「重载配置项」）
 
-> 为什么必须完整重启：新下载的 Python 模块需要重新 import，
-> 只 reload config entry 不会加载新代码。
+> 必须完整重启：新下载的 Python 模块需要重新导入，只 reload config entry 不会加载新代码。
 
-### 方式 B：手动安装
+### 手动安装
 
 把 `custom_components/hoymiles/` 整个目录拷贝到 Home Assistant 配置目录：
 
@@ -94,15 +82,12 @@
 /config/custom_components/hoymiles/
 ```
 
-然后**完整重启** Home Assistant。
+然后**重启 Home Assistant**。
 
-拷贝到树莓派 / HAOS 的常见做法：
+- **HAOS / Supervised** —— 用 Samba share 或 SSH add-on 上传
+- **HA Core / Docker** —— `cp -r` 或 `docker cp`
 
-- **HAOS / Supervised** —— 装 Samba share 或 SSH add-on，访问
-  `\\<host>\config\custom_components\`
-- **HA Core / Docker** —— `cp -r hoymiles /config/custom_components/` 或 `docker cp`
-
-### 前置条件
+### 开始前确认
 
 - Home Assistant **2023.8+**
 - 已安装并配置 **MQTT 集成**
@@ -114,16 +99,20 @@
 
 **设置 → 设备与服务 → 添加集成 → 搜索 `Hoymiles Official`。**
 
-集成会自动扫描 retained 的 `homeassistant/switch/+/config` 主题，把发现的设备列在下拉框
-里，通常直接选一个就行；也可以手动输入 `dev_id`（例如 `MSA-280520260806`）。
+集成会扫描 Broker 上的 retained discovery 主题，把发现的设备列在下拉框里，通常直接
+选一个就行；也可以手动输入 `dev_id` —— 它是 `<client_prefix>-<SN>`，未配置前缀时
+就是 SN。
 
-`dev_id` = `<mqtt_param.client_prefix>-<SN>`，未配置前缀时仅 SN。
+添加时会询问是否生成随附仪表板。选是，就能得到和其他设备一样的三个视图：
+**System**、**Device**、**Control**。版式是模板，只有实体 id 不同；你之后做的修改也
+会保留。
 
 ---
 
 ## 快速上手
 
-设备添加完之后就能用实体和八张卡片了。一个最小仪表盘示例：
+设备添加完之后就有实体和十张卡片了。生成的仪表板通常已经够用；自己写的话，
+一个最小示例：
 
 ```yaml
 type: vertical-stack
@@ -164,16 +153,47 @@ cards:
 > 想显示哪种语言就填哪种。详见
 > [docs/CARDS.zh-Hans.md](docs/CARDS.zh-Hans.md#语言是怎么选的)。
 
-配置 TOU 计划，两条路效果一致：
-
-- **原生向导** —— 设备卡片 → **配置** → *编辑日计划* / *编辑周计划* /
-  *获取当前计划* / *设置 EMS 模式* / *重启设备*
-- **卡片** —— `type: custom:hoymiles-tou-editor`。卡片只有在 EMS 模式为 `tou_plan`
-  时才渲染编辑界面，`require_tou_mode: false` 可以关掉该门控。
+TOU 计划的配置见下一节。
 
 ---
 
-## 八张卡片
+## 控制页
+
+控制页按设备**当前支持的功能**逐张生成卡片：电源、截止电量、风扇、功率上限、加热、
+EMS 模式。它来自设备对自己能力的声明，所以没有风扇的机型就没有风扇卡；设备更换配置
+后，下次启动时卡片也会跟着变。
+
+| EMS 模式 | 设备行为 |
+|---|---|
+| `general` | 自发自用，设备自己决定充放电 |
+| `mqtt_ctrl` | 跟随你下发的目标功率（租约，需要持续刷新） |
+| `fine_ctrl` | 跟随精准控制字段（电网/光伏功率、充放电截止） |
+| `tou_plan` | 执行分时计划 |
+| `meter_ctrl` | 跟随虚拟电表 |
+
+可选哪些模式由设备上报的角色决定（主机 / 单机 / 从机）。`mqtt_ctrl` 是**租约**：
+设定值必须持续下发，所以卡片把定时器跑在 Home Assistant 里，而不是浏览器里。
+一旦离开 `mqtt_ctrl`，或者重启 Home Assistant，重发就会停止，设备约一分钟后
+恢复自行控制。
+
+## 设置分时计划
+
+1. 把 EMS 模式切到 **`tou_plan`**，控制页的 EMS 卡片里会出现编辑器。
+2. 点 **读取**。读取是显式操作：用设备上的内容替换屏幕上的内容。设备里没有计划时
+   会回答「未配置」并停下。
+3. 编辑**日计划**：添加时段，选模式（强制充电 / 光伏充电 / 放电）、时间窗
+   （15 分钟一档）、充放电截止电量和功率上限。时段是串起来的，不可能录入重叠或
+   起止颠倒的区间；结束时间选 `24:00` 就占满当天剩余时间。
+4. 填写**周计划**：每个星期用哪个日计划。没有被任何星期引用的日计划会存到设备里，
+   但不会执行。
+5. 点 **下发**。卡片会先把 EMS 切到 `tou_plan`，依次下发日计划和周计划，并核对
+   设备返回的回执。设备接受即代表格式正确、已经生效，不需要再把整周读回来验证。
+
+> 日计划和周计划是两层数据，缺任何一层都不会运行。
+
+---
+
+## 十张卡片
 
 | 卡片 | 作用 |
 |---|---|
@@ -182,13 +202,18 @@ cards:
 | `custom:hoymiles-pack-list` | 紧凑电池包列表 —— SOC 进度条、温度、加热标记 |
 | `custom:hoymiles-history-chart` | 日 / 月 / 年曲线 + 日期导航，读取长期统计 |
 | `custom:hoymiles-gauge` | 单值仪表盘，支持量程换挡（如 Wh → kWh） |
-| `custom:hoymiles-control` | 开关机 / EMS 模式 / 目标功率 / 最大输出 / 分相上限 / 取计划 / 重启 |
-| `custom:hoymiles-tou-editor` | 分时计划可视化编辑器 |
+| `custom:hoymiles-control` | 开关机 / EMS 模式 / 截止电量 / 风扇 / 功率上限 / 加热 / 目标功率 / 虚拟电表 / 精准控制 / 重启；处于 `tou_plan` 时还内嵌 TOU 编辑器 |
+| `custom:hoymiles-tou-editor` | 分时计划可视化编辑器，也可以单独使用 |
 | `custom:hoymiles-energy-sankey` | 能量流桑基图，读取长期统计 |
+| `custom:hoymiles-alarms` | 当前告警，已把代码翻译成可读文字 |
+| `custom:hoymiles-diagnostics` | 设备与 Home Assistant 的实时 MQTT 日志（仅管理员可见） |
 
-每张卡片都以 `ha-card` 为根、自绘 SVG，不依赖 CDN。
+每张卡片都以 `ha-card` 为根、自绘 SVG，不依赖 CDN，并跟随工具栏的语言切换。
 
-**→ 每张卡片的完整参数说明：[docs/CARDS.md](docs/CARDS.md)**
+> **微逆**（HiFlow 800 / HiFlow Pro）使用另一套 `custom:hoymiles-g2-*` 卡片和自己的
+> 仪表板；上表是微储的卡片。
+
+**→ 每张卡片的完整参数说明：[docs/CARDS.zh-Hans.md](docs/CARDS.zh-Hans.md)**
 
 > 卡片在集成启动时自动注入为前端模块。界面没变化时请硬刷新浏览器（`Ctrl` + `F5`）。
 
@@ -196,14 +221,21 @@ cards:
 
 ## 服务
 
+日常使用用卡片就够了。这些服务面向自动化：
+
 | 服务 | 说明 |
 |---|---|
+| `hoymiles.set_ems_mode` | 切换 EMS 模式 |
 | `hoymiles.set_tou_day_plan` | 下发 `day1`…`day8` 中某一天的日计划 |
 | `hoymiles.set_tou_week_plan` | 下发「星期 → 日计划」映射 |
-| `hoymiles.get_tou_plan` | 查询设备当前计划 |
-| `hoymiles.set_ems_mode` | 切换 EMS 模式（`general` / `mqtt_ctrl` / `tou_plan`） |
+| `hoymiles.get_tou_plan` | 查询某个星期对应的计划 |
+| `hoymiles.set_power_ctrl` / `stop_power_ctrl` | 下发目标功率，并持续重发 |
+| `hoymiles.set_meter_ctrl` / `stop_meter_ctrl` | 虚拟电表设定值，持续重发 |
+| `hoymiles.set_fine_ctrl` / `stop_fine_ctrl` | 精准控制字段，持续重发 |
 | `hoymiles.set_phase_output_power` | 一次性设置 A/B/C 三相输出功率限值 |
 | `hoymiles.reboot` | 重启设备 |
+| `hoymiles.create_dashboard` | （重新）生成随附仪表板 |
+| `hoymiles.get_region` / `set_region` | 设备「今天」按哪个时区计算 |
 
 目标设备二选一：
 
@@ -227,17 +259,12 @@ data:
 
 ## 实体
 
-| 平台 | 来源 | 示例 |
-|---|---|---|
-| `sensor` | `quick/state`（1 秒，所有角色） | `PV Power`、`Grid On Power`、`Battery Status`、`System SOC` |
-| `sensor` | `device/state`（5 分钟，所有角色） | `Grid On Voltage`、`Inverter Power`、`PV1 Power`、`Pack 1 SOC`、`Battery Temperature` |
-| `sensor` | `system/state`（5 分钟，仅主机 / 单机） | `System PV Energy Today`、`Battery Charge Energy Today`、`EMS Mode (Device)` |
-| `sensor` | TOU 话题 | `TOU Plan Status`、`TOU Day Plan Ack`、`TOU Week Plan Ack` |
-| `binary_sensor` | `quick/state`、`device/state` | `Heating`、`System Heating`、`Pack N Heating` |
-| `number` | 集成本地维护 | `Phase A/B/C Output Power` |
+实体覆盖设备上报的读数——功率、电量、温度、SOC、电池包数据和告警——另有加热状态的
+`binary_sensor`、各项上限的 `number`、EMS 模式的 `select`、电源 `switch`，以及 TOU
+状态与回执传感器。
 
-完整的话题映射、固件 discovery 补丁说明与可用性判定逻辑见
-**[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。
+设备不上报的读数就没有对应实体，所以不同型号、不同固件的实体清单会不一样，不需要
+手动配置任何东西。
 
 ---
 
@@ -263,50 +290,15 @@ data:
 |---|---|
 | 添加集成时列表为空 | 确认 MQTT 集成已配置、Broker 地址一致；设备需已连接并发过 retained discovery |
 | 实体一直 `unknown` | 确认 `dev_id` 大小写与 topic 完全一致；`system/state` 仅在主机 / 单机发布 |
-| 卡片找不到 | 集成启动后会自动注入前端模块；若浏览器缓存旧版请强制刷新 |
-| 下发 TOU 报 `10` | 表示设备当前不是 `tou_plan` 模式，先调用 `hoymiles.set_ems_mode` |
-| 日志报 `Invalid config for [switch.mqtt]` | 固件重连时先发了自己的旧报文，集成会在毫秒内补上；实体正常则无需理会 |
-| 日志报 `mode: textarea` 或 `does not generate unique IDs` | 前者是本集成会自动清理的旧固件遗留（升级后应消失）；后者是旧固件把多个 config 的 `unique_id` 写成同一个值，**只影响未被本集成管理的设备**，需升级固件消除 |
-| 开关状态显示 `unknown` | 已按设计改为乐观实体，只能反映本集成下发的状态（设备无开关状态回读） |
-| 实体全部 `unavailable` | 检查设备是否在推送；`quick/state` 停超 2 分钟即判定离线 |
-| 新增 `state_topic` 后实体不跟随 | HA 不会为已存在实体重建订阅，需**完整重启** HA Core |
-| 云平台下载的集成不生效 | 树莓派旧版 HA 注意最低版本要求，或改用「手动拷贝 + 重启」方式 |
-
-更多排错（含 HACS 图标限制、发版相关的坑）见 **[DEPLOY.md](DEPLOY.md)**。
+| 控制页少了一张卡 | 控制页只画设备声明的能力；这个型号没有的功能本来就不会有卡片 |
+| 卡片找不到 / 还是旧版 | 集成启动时自动注入前端模块，请强制刷新浏览器（`Ctrl` + `F5`） |
+| 下发 TOU 提示设备未接受 | 说明设备回执不是 `0`。确认设备状态正常后重新读取再下发；没有被任何星期引用的日计划设备不会执行 |
+| 日志报 `Invalid config for [switch.mqtt]` | 固件重连时先发了自己的旧报文，集成随后会修正；实体正常则无需理会 |
+| 开关状态显示 `unknown` | 已按设计改为乐观实体，只能反映本集成下发的状态 |
+| 实体全部 `unavailable` | 设备停止推送了；静默 2 分钟即判定离线 |
+| 升级后实体不跟随 | 需**完整重启** Home Assistant，只重载配置项不够 |
 
 ---
-
-## 目录结构
-
-```
-hoymiles-ha/
-├── hacs.json                     HACS 元数据
-├── README.md                     英文说明
-├── README.zh-Hans.md             本文件
-├── DEPLOY.md                     发版 / 维护手册
-├── docs/
-│   ├── CARDS.md                  卡片参数总表
-│   └── ARCHITECTURE.md           MQTT 话题、discovery 补丁、实体模型
-├── scripts/                      品牌图生成脚本
-└── custom_components/hoymiles/
-    ├── __init__.py               入口 / 前端资源注册
-    ├── manifest.json
-    ├── const.py                  topic 模板、常量、应答状态码
-    ├── mqtt_util.py              MQTT 收发与设备自动发现
-    ├── coordinator.py            MQTT 推送型 DataUpdateCoordinator + 可用性判定
-    ├── discovery_override.py     固件 discovery 报文补丁
-    ├── sensor.py                 状态传感器 + TOU 回显 / 应答传感器
-    ├── binary_sensor.py          加热状态
-    ├── number.py                 三相输出功率
-    ├── config_flow.py            设备发现与接入
-    ├── options_flow.py           TOU 配置向导
-    ├── services.py               hoymiles.* 服务
-    ├── services.yaml
-    ├── strings.json
-    ├── translations/             en / zh-Hans
-    ├── brand/                    icon.png + logo.png
-    └── www/                      八张 Lovelace 卡片（JS）
-```
 
 ## 许可证
 

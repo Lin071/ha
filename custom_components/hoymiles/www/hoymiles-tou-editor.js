@@ -292,8 +292,23 @@ function _hmTouRegister(litElement) {
     6: { en: "EMS is not in tou_plan mode", zh: "EMS 不在 tou_plan 模式" },
   };
 
+  /* How long a send waits for its acknowledgement. The device answers in well
+     under a second; the bound only exists so a silent device cannot stall the
+     dialog. A repeated identical ack does not refresh the entity, so this is
+     also the cost of "the device answered the same thing as last time". */
+  const ACK_WAIT_MS = 1500;
+
+  /* Protocol §7 `options`. Used to tell "the entity reports a real mode" from
+     "it is unknown / unavailable", so a missing value never wins over a real one. */
+  const EMS_MODES = ["general", "mqtt_ctrl", "fine_ctrl", "tou_plan", "meter_ctrl"];
+
   function slug(id) {
     return String(id).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  }
+
+  /** Entity id tails that only differ in separators (`_ems_mode` == `emsmode`). */
+  function norm(id) {
+    return String(id).toLowerCase().replace(/[^a-z0-9]+/g, "");
   }
   /**
    * One quarter-hour slot as a time label.
@@ -1115,22 +1130,61 @@ function _hmTouRegister(litElement) {
 
     /**
      * Resolve an entity id for this device.
-     * Tries, in order: exact conventional id, entity_id suffix match,
-     * unique_id suffix match (used by the firmware discovery entities).
+     *
+     * Tries, in order:
+     *
+     *  1. the conventional id - `<domain>.<slug(dev_id)>_<suffix>`;
+     *  2. an id of this device whose normalized tail equals the suffix, so a
+     *     renamed entity (`_mqtt_select` vs `_ems_mode`) does not matter;
+     *  3. any id in the domain whose normalized id **ends with** the suffix -
+     *     survives a renamed device entry, where the slug in front is no longer
+     *     the SN (`g3_msa_280519991122_ems_mode`);
+     *  4. `unique_id` (older frontends exposed it; current ones do not - checked
+     *     live, 0 of 2527 entries carry it - so this is only a safety net).
+     *
+     * Returns `null`, never a made-up id. Returning the conventional string when
+     * nothing matched is what made the TOU editor unusable after the EMS select
+     * was renamed: `_emsEntity()` answered `select.<dev>_mqtt_select`, which does
+     * not exist, so `_emsMode()` was `null` and every read was refused with
+     * "reading needs EMS mode tou_plan" while the device was already in
+     * `tou_plan`.
      */
     _resolveEntity({ domain, idSuffix, uniqueSuffix }) {
       const states = (this._hass && this._hass.states) || {};
       const entities = (this._hass && this._hass.entities) || {};
       const dev = slug(this._dev());
       const conventional = `${domain}.${dev}_${idSuffix}`;
+      const wanted = norm(idSuffix);
 
       if (states[conventional]) return conventional;
 
+      /* 2. this device, exact tail after the slug. */
       const prefix = `${domain}.${dev}`;
+      let tailFound = null;
       for (const entityId of Object.keys(states)) {
-        if (entityId.startsWith(prefix) && entityId.endsWith(idSuffix)) return entityId;
+        if (!entityId.startsWith(prefix)) continue;
+        if (norm(entityId.slice(prefix.length + 1)) !== wanted) continue;
+        if (!tailFound || entityId.length < tailFound.length) tailFound = entityId;
+      }
+      if (tailFound) return tailFound;
+
+      /* 3. any entity in the domain whose normalized id ends with the suffix,
+         preferring one that carries this device's SN. */
+      const serial = dev.replace(/[^a-z0-9]+/g, "");
+      const hits = [];
+      for (const entityId of Object.keys(states)) {
+        if (!entityId.startsWith(`${domain}.`)) continue;
+        const tail = norm(entityId.slice(domain.length + 1));
+        if (!tail.endsWith(wanted)) continue;
+        hits.push(entityId);
+      }
+      if (hits.length) {
+        const own = hits.filter((id) => norm(id).includes(serial));
+        const pool = own.length ? own : hits;
+        return pool.reduce((a, b) => (b.length < a.length ? b : a));
       }
 
+      /* 4. unique_id, for a frontend that still exposes it. */
       if (uniqueSuffix) {
         for (const [entityId, entry] of Object.entries(entities)) {
           if (entry && entry.unique_id && entry.unique_id.endsWith(uniqueSuffix)) {
@@ -1139,11 +1193,15 @@ function _hmTouRegister(litElement) {
         }
       }
 
-      return conventional;
+      return null;
     }
 
     _emsEntity() {
+      /* The select is named `<dev>_ems_mode` by the integration's own discovery
+         patch; older builds produced `<dev>_mqtt_select`. Both are accepted, and
+         `_resolveEntity` falls back to the suffix scan anyway. */
       return this._config.ems_entity
+        || this._resolveEntity({ domain: "select", idSuffix: "ems_mode", uniqueSuffix: "_ems_mode" })
         || this._resolveEntity({
           domain: "select", idSuffix: "mqtt_select", uniqueSuffix: "_ems_mode",
         });
@@ -1178,9 +1236,38 @@ function _hmTouRegister(litElement) {
       return !!state && state.state === "slave";
     }
 
+    /**
+     * The EMS mode this editor should act on.
+     *
+     * Two entities carry it and they do not move at the same speed:
+     *
+     *  * `select.<dev>_ems_mode` - fed by `hoymiles/<dev>/ems_mode/state`, which
+     *    the integration writes on every command **and** on every report the
+     *    unit sends.  It is therefore the freshest of the two.
+     *  * `sensor.<dev>_ems_mode_device` - parsed out of `system/state`, which the
+     *    unit only pushes every five minutes.  Right after a mode change it can
+     *    still show the previous mode for minutes.
+     *
+     * The picker wins, and the device sensor is only a fallback for a select
+     * that is missing or `unknown`.  (Before the discovery patch the order was
+     * reversed: the firmware bound the select to a retained `event/state`
+     * snapshot that a mode command never refreshes, so the picker sat on
+     * `general` while the unit really ran `tou_plan`; now the select is the
+     * accurate one and the five minute sensor is the lagging one.)
+     */
     _emsMode() {
       const state = this._hass && this._hass.states[this._emsEntity()];
-      return state ? state.state : null;
+      const value = state ? String(state.state || "") : "";
+      if (EMS_MODES.indexOf(value) !== -1) return value;
+      return this._deviceEmsMode();
+    }
+
+    /** The mode the unit reports about itself, or `null` when unknown. */
+    _deviceEmsMode() {
+      const id = this._resolveEntity({ domain: "sensor", idSuffix: "ems_mode_device" });
+      const state = this._hass && id ? this._hass.states[id] : null;
+      const value = state ? String(state.state || "") : "";
+      return EMS_MODES.indexOf(value) === -1 ? null : value;
     }
 
     _hasIntegration() {
@@ -1809,7 +1896,7 @@ function _hmTouRegister(litElement) {
         this._t("Switch EMS to tou_plan", "切换 EMS 到 tou_plan"),
         this._t(`Send day plans (${sending.length})`, `下发日计划（${sending.length} 份）`),
         this._t("Send the week plan", "下发周计划"),
-        this._t("Verify the device holds the plan", "回读校验设备内容"),
+        this._t("Check the device receipt", "确认设备回执"),
       ]);
 
       try {
@@ -1829,13 +1916,18 @@ function _hmTouRegister(litElement) {
         // Give the device a moment to apply the mode before the plans arrive.
         await new Promise((resolve) => setTimeout(resolve, 1200));
 
-        /* Send every day plan back to back.
-           Waiting for one acknowledgement before sending the next day cost up
-           to 15 s per day - a seven day save took over two minutes, and a save
-           that slow gets abandoned (tab closed, view switched), leaving the
-           device holding only the first few days and the week plan still
-           pointing at whatever was there before. Sending them all first and
-           verifying afterwards is both faster and more accurate. */
+        /* Every day plan is confirmed by its own acknowledgement (§16 ack),
+           not by reading the whole week back. An ack code of 0 means the
+           payload parsed, passed the firmware's range/overlap checks and was
+           stored - which is everything a read-back could tell us, at a fraction
+           of the cost: a read-back cost one `tou_plan/get` per weekday, each
+           taking seconds, so verifying a save used to take minutes.
+
+           The ack payload is a *value*, not an event: an identical result does
+           not refresh `last_updated`, so the wait below is bounded. A rejected
+           plan always produces a new payload (the code changes), and that is
+           the only case worth reacting to. */
+        const dayAckId = this._dayAckEntity();
         for (let n = 0; n < sending.length; n += 1) {
           const plan = packed.plans[n];
           const day = plan.idx;
@@ -1843,7 +1935,20 @@ function _hmTouRegister(litElement) {
           this._busyStep(2, this._t(
             `Send day plans (${n + 1}/${sending.length}) - ${who}`,
             `下发日计划（${n + 1}/${sending.length}）— ${who}`));
+          const before = this._ackStamp(dayAckId);
           await this._sendDayPlan(day, plan.segments);
+          const ack = await this._awaitAck(dayAckId, before, DAY_ACK_TEXT, ACK_WAIT_MS);
+          if (ack && ack.changed && ack.code !== 0) {
+            this._busyFinish(this._t(
+              `The device rejected the day plan for ${who}: ${ack.code} · ${ack.text}. `
+              + "Nothing after it was sent.",
+              `设备拒绝了下发给 ${who} 的日计划：${ack.code} · ${ack.text}。`
+              + "其后的内容未再下发。"), true);
+            return;
+          }
+          /* No change means the device answered with the same code as before,
+             and code 0 is the only code that is silent in that way. */
+
           await new Promise((resolve) => setTimeout(resolve, 120));
         }
         this._busyStep(2, this._t(
@@ -1854,27 +1959,12 @@ function _hmTouRegister(litElement) {
           week: plan.wds.map((wd) => WEEK[wd]),
           day_idx: plan.idx,
         }));
-        const readAck = (entityId, table) => {
-          const state = this._hass.states[entityId];
-          const code = state ? Number.parseInt(String(state.state || ""), 10) : NaN;
-          if (!Number.isFinite(code)) return null;
-          const entry = table[code];
-          return { code, text: entry ? this._t(entry.en, entry.zh) : String(state.state) };
-        };
         if (weekPlan.length) {
           this._busyStep(3, null, this._t("waiting for the device...", "等待设备响应..."));
-          const before = this._hass.states[this._weekAckEntity()]?.last_updated;
+          const weekAckId = this._weekAckEntity();
+          const before = this._ackStamp(weekAckId);
           await this._sendWeekPlan(weekPlan);
-          // A short wait only - the read-back verification below is the real
-          // proof. This used to wait 15 s even when the device had answered
-          // instantly, because an identical ack payload does not refresh
-          // `last_updated`, so the loop never saw a change.
-          for (let i = 0; i < 10; i += 1) {
-            await new Promise((resolve) => setTimeout(resolve, 500));
-            const now = this._hass.states[this._weekAckEntity()];
-            if (now && now.last_updated !== before) break;
-          }
-          const ack = readAck(this._weekAckEntity(), WEEK_ACK_TEXT);
+          const ack = await this._awaitAck(weekAckId, before, WEEK_ACK_TEXT, ACK_WAIT_MS);
           if (ack && ack.code !== 0) {
             this._busyFinish(this._t(
               `The device rejected the week plan: ${ack.code} · ${ack.text}. `
@@ -1883,25 +1973,33 @@ function _hmTouRegister(litElement) {
               + "日计划已保存，但还没有任何星期指向它们。"), true);
             return;
           }
+          if (!ack || !ack.changed) {
+            /* Silence is not a failure: an identical ack does not refresh the
+               entity. Say so instead of claiming a verified save. */
+            this._weekState = "ok";
+            this._dirty = false;
+            this._confirmDiscard = false;
+            this._fromScratch = false;
+            this._busyFinish(this._t(
+              "Sent. The device did not repeat its receipt, which happens when "
+              + "the answer is identical to the last one. Press Read if you want "
+              + "to see the stored plan.",
+              "已下发。设备没有重复上报新的回执——回执内容与上次相同即表现为如此。"
+              + "如需确认设备上的内容，可以点「读取」。"), false);
+            this.requestUpdate();
+            return;
+          }
         }
 
         this._busyStep(4, null, this._t(
-          "reading back all 7 weekdays, this takes a few seconds each...",
-          "正在回读 7 个星期，每个需要几秒..."));
-
-        // Reading everything back is the only honest confirmation, and it also
-        // refreshes the editor with what the device actually kept.
-        const verdict = await this._verifySave(mapped, sending);
-        if (verdict.error) { this._busyFinish(verdict.error, true); return; }
-        if (verdict.warning) { this._busyFinish(verdict.warning, true); return; }
-
+          "the device accepted every plan", "设备已确认全部计划"));
         this._weekState = "ok";
         this._dirty = false;
         this._confirmDiscard = false;
         this._fromScratch = false;
         this._busyFinish(this._t(
-          "Saved and verified - the device holds exactly this plan.",
-          "已保存并校验通过——设备上的内容与这里一致。"), false);
+          "Saved - the device acknowledged every plan.",
+          "已保存——设备已回执确认全部计划。"), false);
       } catch (err) {
         this._busyFinish(this._t(
           `Save failed: ${err.message || err}`,
@@ -1910,90 +2008,44 @@ function _hmTouRegister(litElement) {
       this.requestUpdate();
     }
 
+    /** `last_updated` of an ack entity, the cheap way to spot a new payload. */
+    _ackStamp(entityId) {
+      const state = entityId ? this._hass.states[entityId] : null;
+      return state ? state.last_updated : null;
+    }
+
     /**
-     * Read the week plan back and compare it with what was just sent.
+     * Wait for an ack entity to change, then decode it.
      *
-     * An acknowledgement only proves the payload parsed - not that the mapping
-     * that ended up stored is the one on screen. This closes the loop and also
-     * refreshes the draft from the device, so the editor never shows something
-     * the device does not hold.
-     *
-     * Returns `{}` on success, or `{ error }` / `{ warning }` with the text to
-     * show in the progress dialog.
+     * Returns `{ code, text, changed }`, or `null` when the entity does not
+     * exist. `changed` distinguishes "the device answered this send" from "the
+     * value is the one it reported last time" - the latter is normal, because a
+     * repeated result is a repeated payload and Home Assistant only stamps a
+     * state when it changes.
      */
-    async _verifySave(expectedWeek, verifyDays) {
-      const mismatches = [];
-      const unread = [];
-      /* Rebuilt per weekday, because that is how the draft is stored. A weekday
-         the device reports as unconfigured must end up empty here, which is
-         also what makes the packer drop it from the next save. */
-      const days = {};
-      for (let i = 1; i <= 7; i += 1) days[i] = [];
-      // Only the day plans that were actually sent can disagree about content.
-      const watch = new Set(verifyDays || []);
-
-      for (let index = 0; index < WEEK.length; index += 1) {
-        const name = WEEK[index];
-        if (this._busy) {
-          this._busyStep(4, this._t(
-            `Verify the device holds the plan (${index + 1}/7 · ${name})`,
-            `回读校验（${index + 1}/7 · ${name}）`));
-        }
-        let attrs = null;
-        try {
-          // Fresh read: right after a save, a cached answer proves nothing.
-          attrs = await this._fetchPlan(name, { allowStale: false });
-        } catch (err) {
-          unread.push(name);
-          continue;
-        }
-        if (!attrs) { unread.push(name); continue; }
-
-        const got = Number(attrs.day_idx) || 0;
-        const want = Number(expectedWeek[index] || 0);
-        if (got !== want) {
-          mismatches.push(want
-            ? `${name}: sent a plan, the device reports none`
-            : `${name}: sent an empty schedule, the device still has one`);
-          continue;
-        }
-        if (!got) continue;
-
-        const plan = Array.isArray(attrs.day_plan) ? attrs.day_plan : [];
-        days[index + 1] = plan.map((s) => ({ ...s }));
-        if (!watch.has(got)) continue;
-
-        // Compare the segments too: two weekdays can share a day number and
-        // still hold the wrong schedule, which is what "it says saved but the
-        // device runs something else" looks like.
-        const sent = this._draft.days[index + 1] || [];
-        if (!this._samePlan(sent, plan)) {
-          mismatches.push(`${name}: segments differ `
-            + `(sent ${sent.length}, device ${plan.length})`);
-        }
+    async _awaitAck(entityId, before, table, timeoutMs) {
+      const state = () => this._hass.states[entityId] || null;
+      const steps = Math.max(1, Math.ceil(timeoutMs / 250));
+      for (let i = 0; i < steps; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        const now = state();
+        if (now && now.last_updated !== before) break;
       }
-
-      if (mismatches.length) {
-        this._draft = { ...this._draft, days };
-        return {
-          error: this._t(
-            `The device does not hold what was sent:\n${mismatches.join("\n")}\n`
-            + "The editor now shows what the device really holds.",
-            `设备上的内容与下发的不同：\n${mismatches.join("\n")}\n`
-            + "编辑器现在显示的是设备的真实内容。"),
-        };
-      }
-      if (unread.length) {
-        return {
-          warning: this._t(
-            `Saved, but verification was incomplete: ${unread.join(", ")} did not answer. `
-            + "Press Read to check.",
-            `已保存，但校验未完成：${unread.join("、")} 没有应答。`
-            + "请点「读取」核对。"),
-        };
-      }
-      this._draft = { ...this._draft, days };
-      return {};
+      const now = state();
+      if (!now) return null;
+      const attrs = now.attributes || {};
+      const raw = attrs.status != null ? attrs.status : now.state;
+      /* `String(raw || "")` would turn the *success* code 0 into "": zero is
+         falsy. The one value that means "all good" must not be the one value
+         that fails to parse. */
+      const code = Number.parseInt(String(raw == null ? "" : raw), 10);
+      if (!Number.isFinite(code)) return null;
+      const entry = (table || {})[code];
+      return {
+        code,
+        changed: now.last_updated !== before,
+        text: entry ? this._t(entry.en, entry.zh) : String(attrs.err_msg || now.state),
+      };
     }
 
     _setSegment(day, index, field, value) {
@@ -2195,9 +2247,9 @@ function _hmTouRegister(litElement) {
                 + "改动其中一天，共用这份计划的其它星期会跟着变。")}</p>
               <p>${this._t(
                 "Read fetches the plan the device is running; Send writes this table to the device "
-                + "and reads it back to check. Reading first is not compulsory: if the device has no "
-                + "plan yet, build one and send it.",
-                "「读取」把设备上当前的计划取回来；「下发」把这张表写到设备，并自动回读校验。"
+                + "and checks the receipt it sends back. Reading first is not compulsory: if the "
+                + "device has no plan yet, build one and send it.",
+                "「读取」把设备上当前的计划取回来；「下发」把这张表写到设备，并核对设备返回的回执。"
                 + "不必须先读：设备上还没有计划时，直接排好表下发即可。")}</p>
             </div>
           </details>

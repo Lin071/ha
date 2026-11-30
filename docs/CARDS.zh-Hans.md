@@ -1,6 +1,6 @@
 # 卡片参数总表
 
-`hoymiles` 集成捆绑的八张 Lovelace 卡片的完整参数说明。
+`hoymiles` 集成捆绑的十张 Lovelace 卡片的完整参数说明。
 
 [English](CARDS.md) · **简体中文**
 
@@ -8,7 +8,7 @@
 
 ## 卡片如何加载
 
-集成启动时会把八张卡片全部注册为前端模块，因此**无需手动添加资源**，也不依赖任何
+集成启动时会把十张卡片全部注册为前端模块，因此**无需手动添加资源**，也不依赖任何
 CDN。用 **添加卡片 → 手动** 粘贴 YAML，或直接写进仪表盘 YAML 文件即可。
 
 集成安装完并重启 Home Assistant 之后，卡片类型为 `custom:hoymiles-*`。
@@ -567,7 +567,10 @@ icon: battery
 
 ## 6. `custom:hoymiles-control`
 
-把《禾迈微储 MQTT 协议开发指南》§10~§20 里**所有可下发的控制**做成按钮 / 输入框。
+控制页：开关机、EMS 模式、截止电量、风扇、功率上限、加热、目标功率、虚拟电表、精准控制，
+以及重启按钮。页面上有哪些卡片来自设备**启动时声明的能力**：没有风扇的机型就没有风扇卡，
+设备更换配置后下次启动时卡片也会跟着变，不会出现点了没反应的按钮。
+
 指令**直接发布到协议 topic**（qos 1、retain false），因此即使某个 discovery 实体缺失
 或选项列表比协议窄，卡片也仍可用；当前值则从对应实体回读。
 
@@ -583,24 +586,26 @@ title: 设备控制
 | `dev_id` | string | — | **必填** |
 | `title` | string | 本地化的「设备控制」 | 卡片标题 |
 | `language` | `en` \| `zh` \| `de` | *工具栏切换* | 钉死本卡片语言；不填则跟随工具栏里的选择（默认英文）。`zh-Hans` / `zh-Hant` / `zh-CN` 都选中文，`de-AT` / `de-CH` 选德语。 |
-| `show_power_ctrl` | bool | `true` | `false` 隐藏「目标功率」行 |
-| `show_phase` | bool | `true` | `false` 隐藏「分相输出上限」行 |
-| `show_log` | bool | `true` | `false` 隐藏「MQTT 日志」行（日志本身默认是关的） |
-| `show_topics` | bool | `false` | 在每行下方显示 MQTT 主题（调试用） |
-| `subtitle` | bool | `true` | `false` 隐藏标题右侧的灰色说明 |
+| `show_power_ctrl` | bool | `true` | `false` 隐藏「目标功率」控件 |
+| `show_phase` | bool | `true` | `false` 隐藏功率上限卡里的「分相」部分 |
+| `show_topics` | bool | `false` | 在每个控件下方显示 MQTT 主题（调试用） |
+| `subtitle` | bool | `true` | `false` 隐藏标题旁的灰色说明 |
 
-### 各行与协议 topic
+### 页面上的卡片
 
-| 行 | 协议 topic | 说明 |
+| 卡片 | 控件 | 协议 topic |
 |---|---|---|
-| 设备开关 | `switch/<dev_id>/set` | `ON` / `OFF` |
-| EMS 模式 | `select/<dev_id>/ems_mode/command` | `general` / `mqtt_ctrl` / `tou_plan`，不支持的选项自动置灰 |
-| 目标功率 | `number/<dev_id>/power_ctrl/set` | 带符号设定点：**正数放电，负数充电**。仅 `mqtt_ctrl` 模式有效，需至少每分钟下发一次，否则设备回落到自行控制 |
-| 最大输出 | `number/<dev_id>/output_power/set` | 输出上限（W）。只改上限，不影响当前功率 |
-| 分相输出上限 | `number/<dev_id>/phase_output_power/set` | 每相（A / B / C）上限，按 `{"phase_a":..,"phase_b":..,"phase_c":..}` 下发 |
-| 获取 TOU 计划 | `sensor/<dev_id>/tou_plan/get` | 应答发布在 `tou_plan/status` |
-| 重启设备 | `button/<dev_id>/reboot/trigger` | 二次确认后发 `RESTART` |
-| MQTT 日志 | （不发送，只是订阅） | 默认关闭；打开后实时显示设备上报与 HA 下发的数据 |
+| 电源 | 开关机、重启 | `switch/<dev_id>/set`、`button/<dev_id>/reboot/trigger` |
+| 截止电量 | 充电 / 放电截止 SOC | `number/<dev_id>/soc_h_limit/set`、`number/<dev_id>/soc_l_limit/set` |
+| 风扇 | 关闭 / 自动 / 手动，以及各档目标转速 | `<dev_id>/fan/set`（对象，可只写部分字段） |
+| 功率控制 | 输出、输入、分相、馈网上限 | `number/<dev_id>/output_power/set`、`input_power/set`、`phase_output_power/set`、`<dev_id>/feed_power/set` |
+| 加热控制 | 关闭 / 功率 / 温度，以及目标电池包 | `<dev_id>/heat/set`（对象，可只写部分字段） |
+| EMS 模式 | 模式选择；处于 `tou_plan` 时内嵌 TOU 编辑器 | `select/<dev_id>/ems_mode/command` |
+| 目标功率 | 带符号设定点，以及定时重发 | `number/<dev_id>/power_ctrl/set` |
+| 虚拟电表 | 功率与电量设定值 | `number/<dev_id>/meter_ctrl/set`（对象） |
+| 精准控制 | 电网功率、光伏功率与充放电截止 | `<dev_id>/fine_ctrl/set`（对象） |
+
+截止电量卡的充电截止始终比放电截止高至少 10%，两根滑纽会在相遇之前停住。
 
 ### 设定点定时重发在 Home Assistant 里跑
 
@@ -631,38 +636,24 @@ title: 设备控制
   0 W、默认间隔、开关就绪，而不是上一次的设定值。
 
 
-### MQTT 日志
+### MQTT 日志已经独立成卡
 
-「计划与维护」最后一行是 **MQTT 日志**，**默认关闭**。打开后卡片会通过 Home Assistant 的
-WebSocket（`mqtt/subscribe` 命令）订阅两个通配主题，把两个方向的数据混在一条时间线上显示：
-
-| 通配主题 | 内容 |
-|---|---|
-| `homeassistant/+/<dev_id>/#` | 设备上报的状态（`quick/state` 1 秒、`device/state`、`system/state`、`tou_plan/status`、discovery 配置）+ HA 下发的命令（`set`/`command`/`trigger`/`get`） |
-| `hoymiles/<dev_id>/#` | 集成自己的主题（`availability` 在线看护、`ems_mode/state` 回显） |
-
-- 方向按主题判定：**HA 写命令侧**（`/set`、`/command`、`/trigger`、`/get`）记作
-  「HA 下发」，其余记作「设备上报」；`hoymiles/` 那一族是集成自己的，也算下发。
-- 每行显示时间、方向胶囊、去掉样板后的主题（如 `sensor/quick/state`，完整 topic 在悬停提示里）
-  和 payload；payload 是 JSON 就自动缩进，过长则截断。
-- 列表**只保留最近 200 条**（`quick/state` 每秒一条，约 3 分钟），丢弃的旧条数会计数显示。
-- 关闭时**不订阅任何主题**（不看就不占资源）；离开页面会退订，回到页面时若还开着会自动恢复。
-- 🔴 `mqtt/subscribe` 在 Home Assistant 里**仅管理员可用**，所以非管理员账号打开时会看到
-  一行提示而不是数据流。
+日志以前是本页上的一个开关，现在是 `custom:hoymiles-diagnostics`（第 10 节），
+可以加到任意仪表盘，默认**关闭**。控制页只留控制项。
 
 ### 行为说明
 
 - 卡片的范围提示（如 `-1000 ~ 1000 W`）优先读实体的 `min` / `max` 属性，
   读不到时用协议默认值。
-- 布局参考 iOS 设置页：小组件包在圆角分组里、组间有灰色小节标题
-  （**电源与模式 / 功率设置 / 计划与维护**）、每行是「图标 + 名称 + 右侧控件」，
-  分割线**左侧内缩**；开关机与 EMS 模式用**分段控件**，危险操作（重启）用红色。
+- 布局参考 iOS 设置页：小组件包在圆角分组里、组间有灰色小节标题、
+  每行是「图标 + 名称 + 右侧控件」，分割线**左侧内缩**；开关机与 EMS 模式用**分段控件**，
+  危险操作（重启）用红色。
 - **开关机很慢**：固件要把 PCS（及电池包）真正停下来或启动起来。卡片会把请求状态
   显示为「待确认」最多 5 秒，直到设备回读到位，随后短暂显示对勾。
-- 每行的 MQTT topic **默认不显示**（它们是调试信息，会挤掉正文）；需要时用
+- 每个控件的 MQTT topic **默认不显示**（它们是调试信息，会挤掉正文）；需要时用
   `show_topics: true` 打开。
-- **MQTT 日志**：见上一节。它默认关闭，开关就在「计划与维护」那一行；`show_log: false`
-  可以把整行去掉。
+- 卡片列表跟随设备自己的声明，而不是固定模板，所以两台不同型号的设备显示出不同的
+  卡片是正常的。
 
 ---
 
@@ -940,3 +931,55 @@ HA 自带能源仪表盘有 Sankey 风格的「能量分布」卡片，但节点
 > 中间天数的增量会丢失；累计型没有这个问题。
 
 设备特有的 **EPS / 插座 / 离网** 端口官方模型装不下，那部分用本卡片展示。
+
+---
+
+## 9. `custom:hoymiles-alarms`
+
+设备上**尚未解除**的告警，已把数字代码翻译成可读文字。没有告警时整张卡片会自动隐藏，
+健康系统上不占任何空间。
+
+```yaml
+type: custom:hoymiles-alarms
+dev_id: MSA-280520260806
+language: zh
+```
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `dev_id` | string | — | **必填** |
+| `title` | string | 本地化的「当前告警」 | 卡片标题，可写 `{en, zh, de}` 映射 |
+| `language` | `en` \| `zh` \| `de` | *工具栏切换* | 钉死本卡片语言 |
+| `entity` | entity id | 自动 | 直接指定告警实体，不再按 `dev_id` 查找 |
+| `max` | number | `20` | 最多显示多少条（协议单次最多 20 条） |
+
+告警来自 `Active Alarms` 传感器：它的 **state** 是当前告警数量，`alarms` 属性是条目列表
+（新的在前）。卡片刻意**没有确认按钮**——协议里没有确认告警的手段，放了按钮要么是假的，
+要么什么也不做。
+
+---
+
+## 10. `custom:hoymiles-diagnostics`
+
+设备与 Home Assistant 之间 MQTT 流量的实时视图：设备上报的内容和 HA 下发的内容显示在
+同一条时间线上。某个读数看起来不对、或者命令似乎没生效时，用它定位。
+
+```yaml
+type: custom:hoymiles-diagnostics
+dev_id: MSA-280520260806
+```
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `dev_id` | string | — | **必填** |
+| `title` | string | 本地化的「诊断」 | 卡片标题，可写 `{en, zh, de}` 映射 |
+| `subtitle` | bool | `true` | `false` 隐藏标题下的设备编号 |
+
+- 日志是一个**默认关闭的开关**：不打开就不订阅、也不显示任何内容，闲置时不产生开销。
+- 订阅 `homeassistant/+/<dev_id>/#`（设备与 discovery 流量）和
+  `hoymiles/<dev_id>/#`（集成自己的主题）。
+- 方向按主题判定：`/set`、`/command`、`/trigger`、`/get` 记作「HA 下发」，
+  其余记作「设备上报」。
+- 只保留最近 **200 条**，JSON 会自动缩进；没往上翻时自动滚到最新一条。
+- Home Assistant 限制 `mqtt/subscribe` **仅管理员可用**，非管理员账号会看到一行提示
+  而不是数据流。

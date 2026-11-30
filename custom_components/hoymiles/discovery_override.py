@@ -28,11 +28,13 @@ Patches
       ``ON`` wakes the device, ``OFF`` puts it to sleep, and there is no
       readable power state to report.
 ``select/<dev_id>/ems_mode``
-    * add ``state_topic`` pointing at an integration owned topic.  The firmware
-      select has no state topic at all, so it read ``unknown`` after every Home
-      Assistant restart.  ``coordinator.py`` keeps that topic in sync with the
-      last commanded value and with the mode the device reports in
-      ``system/state``.
+    * rewrite ``state_topic`` to an integration owned topic *and* drop the
+      firmware's ``value_template``.  The firmware binds the select to
+      ``event/state``, whose retained payload is a boot snapshot that a mode
+      command does not refresh - the picker therefore showed ``general`` while
+      the unit was really in ``tou_plan``.  ``coordinator.py`` keeps the
+      integration's topic in sync with the last commanded value and with the
+      mode the device reports in ``event/state`` / ``system/state``.
 ``sensor/<dev_id>/soc``, ``sensor/<dev_id>/bat_p``
     * add ``state_class: measurement`` so Home Assistant records long term
       statistics for them.
@@ -200,11 +202,33 @@ def _patch_switch(dev_id: str, payload: dict[str, Any]) -> bool:
 
 
 def _patch_ems_mode(dev_id: str, payload: dict[str, Any]) -> bool:
-    """Make the EMS mode select keep its value across restarts (P1-1)."""
-    if payload.get("state_topic") or payload.get("value_template"):
+    """Point the EMS mode select at the topic this integration keeps in sync.
+
+    The firmware ships a state topic of its own -
+    ``homeassistant/sensor/<SN>/event/state`` with
+    ``value_template: {{ value_json.ems_mode }}`` - and it looks right, which is
+    why the patch used to skip it.  It is not: the retained copy of
+    ``event/state`` is the snapshot from the last boot, and a **mode command does
+    not refresh it**.  Measured on MSA-280519991122 (2026-11-30): the unit had
+    been running ``tou_plan`` for minutes - its own sensor, parsed from
+    ``system/state``, said so - while ``event/state`` still carried ``general``.
+    Bound to that template, the picker showed self-consumption, snapped back
+    right after every switch, and the TOU card refused to read with "switch to
+    ``tou_plan`` first".
+
+    ``T_EMS_MODE_STATE`` is fed by both reports *and* by the command echo, so it
+    is never staler than the firmware's topic.  Taking it over is therefore always
+    right, and idempotent: a payload that already points here is left untouched.
+    """
+    wanted = T_EMS_MODE_STATE.format(dev_id=dev_id)
+    if payload.get("state_topic") == wanted and not payload.get("value_template"):
         return False
 
-    payload["state_topic"] = T_EMS_MODE_STATE.format(dev_id=dev_id)
+    payload["state_topic"] = wanted
+    # A leftover template would be applied to *our* payload, which is the bare
+    # mode string rather than JSON - ``value_json`` on it raises, and the select
+    # would read ``unknown`` forever.
+    payload.pop("value_template", None)
     return True
 
 

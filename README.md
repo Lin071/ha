@@ -1,103 +1,90 @@
-# Hoymiles Official for Home Assistant — **BETA (Internal)**
-
-> [!WARNING]
-> **Internal beta / test channel.** This repository is for R&D and QA only.
-> It is **not** listed in HACS and is **not** intended for end users.
-> End users should install the released integration via HACS search (**Hoymiles Official**).
-> Versions here may be unstable, incompatible with your firmware, or changed without notice.
+# Hoymiles Official for Home Assistant
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://hacs.xyz)
 [![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2023.8%2B-41BDF5.svg)](https://www.home-assistant.io)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Bring a **Hoymiles Micro Storage** system into Home Assistant — with a visual editor for
-**time-of-use (TOU) charge/discharge plans** and **eight purpose-built Lovelace cards**
-that mirror the layout of the Hoymiles app.
+Bring a **Hoymiles Micro Storage** system (MS-A2, HiBattery 4020 X / 4020 AC / 1920 AC)
+and the **Hoymiles micro inverters** (HiFlow 800, HiFlow Pro 1-in-1 / 2-in-1 / 4-in-1)
+into Home Assistant. Everything stays on your LAN: the integration uses the same MQTT
+broker the device already talks to, and gives you a ready-made dashboard with **ten
+self-drawn Lovelace cards** and a visual **time-of-use (TOU) plan editor**.
 
 **English** · [简体中文](README.zh-Hans.md)
+
+> **This is the preview channel.** New features land here first, so releases can be more
+> frequent than the stable one. For the stable release, install **Hoymiles Official**
+> from HACS search.
 
 | Where to go next | |
 |---|---|
 | Install and use it | this page |
 | Every card option, in full | **[docs/CARDS.md](docs/CARDS.md)** |
-| MQTT topics, firmware discovery patches, entity list | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** |
-| Publishing a release / maintaining this repo | **[DEPLOY.md](DEPLOY.md)** |
 
 ---
 
-## Highlights
+## What you get
 
-- **Plain MQTT, no cloud.** The integration reuses Home Assistant's own MQTT
-  integration (`dependencies: ["mqtt"]`) — no second broker, no account, no cloud hop.
-  Everything stays on your LAN.
-- **Reads the device's real topics.** Entities are created from `quick/state` (1 s),
-  `device/state` (5 min) and `system/state` (5 min), following the
-  *Hoymiles Micro Storage MQTT Protocol Development Guide V0.5.1*.
-- **Fixes what the firmware gets wrong — without a firmware update.** Some firmware
-  builds publish MQTT discovery payloads that Home Assistant rejects outright. The
-  integration rewrites those payloads on the fly and republishes them retained. It is
-  idempotent: once the firmware is fixed, the patch becomes a no-op.
-- **TOU plan editor.** Configure `day1`…`day8`, assign a day plan to each weekday, push
-  them, then switch EMS mode to `tou_plan` — from a native options wizard *or* from a
-  visual card.
-- **Eight bundled Lovelace cards**, registered as frontend modules automatically, so
+- **Everything stays local.** The integration reuses Home Assistant's own MQTT
+  integration — no cloud account, no vendor app, no second broker. Nothing leaves
+  your LAN.
+- **One-click device setup.** It lists the devices that already publish on your
+  broker, so you pick yours from a dropdown instead of typing identifiers.
+- **A dashboard that is ready to use.** Adding a device offers to build a three-view
+  dashboard (System / Device / Control): live power flow, the battery stack with
+  per-pack SOC and temperature, today's and historical curves, an energy sankey and
+  the active alarms.
+- **Only what your device can do.** The Control page is built from what the unit
+  announces when it starts, and follows it if the profile changes. A function the
+  hardware does not have simply has no card, so there are no dead buttons.
+- **TOU plans without guesswork.** Read the plan stored on the device, edit day plans
+  and the weekday mapping visually, then send it back. The card checks the receipt the
+  device returns instead of re-reading the whole week, so a save takes seconds — and
+  it tells you when the device did not accept the plan.
+- **Ten bundled Lovelace cards**, registered as frontend modules automatically, so
   there is no manual "add resource" step. All of them are self-drawn SVG with
   **no CDN and no third-party card** — they work offline.
-- **Trilingual, and the reader decides.** English, Simplified Chinese and German, with
-  one language switch in the Home Assistant toolbar - left of the add / search /
-  assist / edit buttons, so it is on every view of every dashboard. Picking one
-  switches **every** card on the page at once and is remembered in the browser, so a
-  shared wall panel keeps its language without touching the Home Assistant profile.
-  **English is the default** - a card deliberately does not follow the UI language any
-  more. Text **you** write can follow too - give `title` / `name` / `label` a map
+- **Works with the firmware you have.** Some firmware builds publish discovery
+  messages that Home Assistant rejects. The integration corrects them as they are
+  applied, so no firmware update is needed.
+- **Trilingual, and the reader decides.** English, Simplified Chinese and German, from
+  one switch in the Home Assistant toolbar. The choice applies to every card on the
+  page at once, is remembered in the browser, and English is the default. Text **you**
+  write can follow too — give `title` / `name` / `label` a map
   (`{en: History, zh: 历史数据, de: Verlauf}`) instead of a string. See
   [docs/CARDS.md](docs/CARDS.md#making-your-own-text-follow-the-language-too).
-  Pin a single card with `language: en` / `language: zh` / `language: de` when you need
-  to.
-
-> Home Assistant's own text - the `markdown` card and the **view/tab titles** - has no
-> per-user language and cannot be rewritten when the dropdown changes, so the generated
-> dashboards keep the three tabs in English (`System`, `Device`, `Control`). Write your
-> own bilingually (`System status / 系统状态`) if you want something else. Also note that
-> a view with an `icon` shows **only the icon** unless you set
-> `show_icon_and_title: true`.
-> See [docs/CARDS.md](docs/CARDS.md#why-the-view-tabs-cannot-follow-the-language).
 - **Honest availability.** If the device stops pushing, entities turn `unavailable`
   within 2 minutes instead of showing stale numbers forever.
 
-## Compatibility
+## Requirements
 
 | Item | Requirement |
 |---|---|
-| **Home Assistant** | 2023.8 or newer (declared in `hacs.json`) |
-| **Required integration** | Home Assistant **MQTT**, pointed at the same broker as the device |
-| **Devices** | MS-A2 · HiBattery 4020 X · HiBattery 1920 AC |
-| **Firmware** | Must publish MQTT discovery under the `homeassistant/` prefix |
-| **Recorder** | Optional — only needed by the history chart and the energy sankey |
+| **Home Assistant** | 2023.8 or newer |
+| **MQTT integration** | Required, pointed at the same broker as the device |
+| **Devices** | Micro Storage: MS-A2, HiBattery 4020 X / 4020 AC / 1920 AC. Micro inverters: HiFlow 800, HiFlow Pro 1-in-1 / 2-in-1 / 4-in-1 |
+| **Firmware** | Publishes MQTT discovery under the `homeassistant/` prefix |
+| **Recorder** | Optional — only the history chart and the energy sankey need it |
 
-> Different models report different data. The cards degrade gracefully: a value the
-> device never publishes simply does not render.
+> Different models report different data. Entities and cards leave out what the
+device never sends instead of showing a dash forever.
 
 ---
 
 ## Installation
 
-> [!IMPORTANT]
-> This is the **beta** repository. It is **not** discoverable through HACS search.
-> You must add it as a **custom repository** using the URL below.
-
-### Option A — HACS custom repository (for QA / test team)
+### HACS (recommended)
 
 1. Open **HACS → Integrations**
 2. Click **⋮ (top right) → Custom repositories**
 3. Repository: `https://github.com/hoymiles-ha/ha_beta`, category **Integration**
 4. Click **Add**, then search for **Hoymiles Official (Beta)** and click **Download**
-5. **Restart Home Assistant Core completely** (not just "Reload config entry")
+5. **Restart Home Assistant** — a full restart, not just "Reload config entry"
 
-> Why a full restart: the newly downloaded Python modules have to be re-imported.
-> Reloading the config entry alone will not load new code.
+> A full restart is needed because the new Python modules have to be imported.
+> Reloading the config entry alone does not load new code.
 
-### Option B — Manual
+### Manually
 
 Copy the whole `custom_components/hoymiles/` folder into your Home Assistant
 configuration directory:
@@ -106,15 +93,12 @@ configuration directory:
 /config/custom_components/hoymiles/
 ```
 
-Then **restart Home Assistant completely**.
+Then **restart Home Assistant**.
 
-Typical ways to get the files onto a Raspberry Pi / HAOS box:
+On **HAOS / Supervised** use the Samba share or SSH add-on; on **HA Core / Docker**
+use `cp -r` or `docker cp`.
 
-- **HAOS / Supervised** — install the Samba share or SSH add-on and browse to
-  `\\<host>\config\custom_components\`
-- **HA Core / Docker** — `cp -r hoymiles /config/custom_components/` or `docker cp`
-
-### Prerequisites
+### Before you start
 
 - Home Assistant **2023.8+**
 - The **MQTT integration** installed, configured and connected
@@ -122,27 +106,25 @@ Typical ways to get the files onto a Raspberry Pi / HAOS box:
 
 ---
 
-## Adding your device
+## Adding a device
 
-**Settings → Devices & Services → Add Integration → search "Hoymiles Official".**
+**Settings → Devices & Services → Add integration → "Hoymiles Official".**
 
-The integration scans retained `homeassistant/switch/+/config` topics and lists every
-device it finds in a dropdown, so you normally just pick one. You can also type the
-`dev_id` by hand (for example `MSA-280520260806`).
-
-The `dev_id` is `<client_prefix>-<SN>`, or just the SN when no prefix is configured.
+The integration scans the retained discovery topics on your broker and lists every
+device it finds; pick one from the dropdown. You can also type the identifier
+(`dev_id`) by hand — it is `<client_prefix>-<SN>`, or just the SN when no prefix is
+configured.
 
 The wizard asks whether to build the bundled dashboard. Say yes and you get the same
-three views (**System**, **Device**, **Control**) as every other device of this
-integration — the layout is a template, only the entity ids differ. See
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#auto-generated-dashboard) for how the
-template stays in sync while keeping edits you make by hand.
+three views as every other device — **System**, **Device** and **Control**. The layout
+is a template; only the entity ids differ, and edits you make later are kept.
 
 ---
 
 ## Quick start
 
-Once the device is added you get entities plus eight cards. A minimal dashboard:
+After adding the device you have entities and ten cards. The generated dashboard is
+usually all you need; a hand-written one looks like this:
 
 ```yaml
 type: vertical-stack
@@ -184,29 +166,74 @@ cards:
 > those in whichever language you want. See
 > [docs/CARDS.md](docs/CARDS.md#how-the-language-is-chosen).
 
-Configuring a TOU plan, either way works:
-
-- **Native wizard** — device card → **Configure** → *Edit day plan* / *Edit week plan* /
-  *Get current plan* / *Set EMS mode* / *Reboot device*
-- **Card** — `type: custom:hoymiles-tou-editor`. It only renders the editor while EMS
-  mode is `tou_plan`; set `require_tou_mode: false` to disable that gate.
+Configuring a TOU plan is covered in [Setting up a TOU plan](#setting-up-a-tou-plan).
 
 ---
 
-## The eight cards
+## The Control page
+
+The Control page shows one card per function the unit currently supports — power,
+cut-off SOC, fan, power limits, heating, EMS mode. It is built from what the device
+reports about itself, so a model without a fan has no fan card, and a unit whose role
+changes gets its cards adjusted on the next start-up.
+
+| EMS mode | What the unit does |
+|---|---|
+| `general` | Self-consumption; the device decides on its own |
+| `mqtt_ctrl` | Follows the power setpoint you send (a lease that must be refreshed) |
+| `fine_ctrl` | Follows the fine-control fields (grid power, PV power, cut-offs) |
+| `tou_plan` | Runs the time-of-use plan |
+| `meter_ctrl` | Follows a virtual meter |
+
+Which modes are offered depends on the role the unit reports (master, single or
+slave). `mqtt_ctrl` is a **lease**: the setpoint must keep arriving, so the card's
+timer runs inside Home Assistant rather than in the browser. Leave `mqtt_ctrl` — or
+restart Home Assistant — and the repeat stops, and the unit returns to its own
+control about a minute later.
+
+## Setting up a TOU plan
+
+1. Switch the EMS mode to **`tou_plan`**. The editor appears inside the EMS card of
+   the Control page.
+2. Press **Read**. Reading is explicit: it replaces what is on screen with what the
+   device actually holds. A device with no plan answers "not configured" and stops
+   there.
+3. Edit a **day plan**. Add segments with a mode (force charge / PV charge /
+   discharge), a time window in 15-minute steps, the charge/discharge stop SOCs and
+   the power ceilings. Segments are chained, so overlapping or reversed ranges cannot
+   be entered; an end of `24:00` fills the rest of the day.
+4. Fill in the **week plan**: which day plan runs on each weekday. A day plan that no
+   weekday points at is stored on the device but never runs.
+5. Press **Save & Activate**. The card switches the unit to `tou_plan`, sends the day
+   plans and then the week plan, and checks the receipt the device returns. The device
+   accepting the plan is the confirmation — there is no need to read the whole week
+   back.
+
+> Day plans and the week plan are two layers. Missing either one means nothing runs.
+
+---
+
+## The cards
 
 | Card | What it does |
 |---|---|
 | `custom:hoymiles-power-flow` | Wiring schematic of PV1 / PV2 / grid / load / smart plug / storage with live power and animated flow |
-| `custom:hoymiles-battery` | Battery stack drawn to match the *actual* pack count (1–4), with per-pack SOC & temperature, the host temperature and the head status display |
+| `custom:hoymiles-battery` | Battery stack drawn to match the *actual* pack count (1–4), with per-pack SOC and temperature, the host temperature and the head status display |
 | `custom:hoymiles-pack-list` | Compact pack list — SOC bar, temperature, heating flag |
-| `custom:hoymiles-history-chart` | Day / month / year curves with date navigation, reads long-term statistics |
+| `custom:hoymiles-history-chart` | Day / month / year curves with date navigation, from long-term statistics |
 | `custom:hoymiles-gauge` | Single-value gauge with range switching (e.g. Wh → kWh) |
-| `custom:hoymiles-control` | On/off, EMS mode, target power, max output, per-phase limit, TOU fetch, reboot |
-| `custom:hoymiles-tou-editor` | Visual TOU plan editor |
+| `custom:hoymiles-control` | Power on/off, EMS mode, cut-off SOC, fan, power limits, heating, target power, virtual meter, fine control and reboot — and it hosts the TOU editor while the unit is in `tou_plan` |
+| `custom:hoymiles-tou-editor` | Visual TOU plan editor, also usable on its own |
 | `custom:hoymiles-energy-sankey` | Energy-flow sankey built from long-term statistics |
+| `custom:hoymiles-alarms` | Active alarms, decoded to readable text |
+| `custom:hoymiles-diagnostics` | Live MQTT log of what the device sends and what Home Assistant sends (administrators only) |
 
-Each card is rooted at `ha-card`, is self-drawn SVG, and needs no CDN.
+Each card is rooted at `ha-card`, is self-drawn SVG, needs no CDN, and follows the
+toolbar language switch.
+
+> The **micro inverters** (HiFlow 800 / HiFlow Pro) get their own set of
+> `custom:hoymiles-g2-*` cards and a dashboard of their own; the cards above are the
+> storage ones.
 
 **→ Complete option reference for every card: [docs/CARDS.md](docs/CARDS.md)**
 
@@ -217,14 +244,21 @@ Each card is rooted at `ha-card`, is self-drawn SVG, and needs no CDN.
 
 ## Services
 
+The cards cover everyday use. These services are for automations:
+
 | Service | Purpose |
 |---|---|
-| `hoymiles.set_tou_day_plan` | Push the day plan for one of `day1`…`day8` |
-| `hoymiles.set_tou_week_plan` | Map weekdays to day plans |
-| `hoymiles.get_tou_plan` | Query the device's current plan |
-| `hoymiles.set_ems_mode` | Switch EMS mode (`general` / `mqtt_ctrl` / `tou_plan`) |
-| `hoymiles.set_phase_output_power` | Set A/B/C phase output limits in one call |
+| `hoymiles.set_ems_mode` | Switch the EMS mode |
+| `hoymiles.set_tou_day_plan` | Write one day plan (`day1`…`day8`) |
+| `hoymiles.set_tou_week_plan` | Write the weekday → day plan mapping |
+| `hoymiles.get_tou_plan` | Read the plan stored for one weekday |
+| `hoymiles.set_power_ctrl` / `stop_power_ctrl` | Send a setpoint, and keep re-sending it |
+| `hoymiles.set_meter_ctrl` / `stop_meter_ctrl` | Virtual-meter setpoint, repeating |
+| `hoymiles.set_fine_ctrl` / `stop_fine_ctrl` | Fine-control fields, repeating |
+| `hoymiles.set_phase_output_power` | Set the A/B/C output limits in one call |
 | `hoymiles.reboot` | Restart the device |
+| `hoymiles.create_dashboard` | (Re)build the bundled dashboard |
+| `hoymiles.get_region` / `set_region` | Time zone the device's "today" is measured in |
 
 Target the device with **one** of:
 
@@ -248,17 +282,13 @@ data:
 
 ## Entities
 
-| Platform | Source | Examples |
-|---|---|---|
-| `sensor` | `quick/state` (1 s, all roles) | `PV Power`, `Grid On Power`, `Battery Status`, `System SOC` |
-| `sensor` | `device/state` (5 min, all roles) | `Grid On Voltage`, `Inverter Power`, `PV1 Power`, `Pack 1 SOC`, `Battery Temperature` |
-| `sensor` | `system/state` (5 min, master / standalone only) | `System PV Energy Today`, `Battery Charge Energy Today`, `EMS Mode (Device)` |
-| `sensor` | TOU topics | `TOU Plan Status`, `TOU Day Plan Ack`, `TOU Week Plan Ack` |
-| `binary_sensor` | `quick/state`, `device/state` | `Heating`, `System Heating`, `Pack N Heating` |
-| `number` | integration-local | `Phase A/B/C Output Power` |
+Entities cover the readings the device publishes — power, energy, temperature, SOC,
+pack data and alarms — plus heating `binary_sensor`s, the limits as `number`s, the
+EMS mode as a `select`, the power switch, and the TOU status and acknowledgement
+sensors.
 
-For the full topic map, the firmware discovery patches and the availability logic, see
-**[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+A reading the device does not publish has no entity, so the list differs by model and
+firmware. Nothing has to be configured by hand.
 
 ---
 
@@ -286,51 +316,15 @@ Manual installs are **not** upgraded automatically — copy the files again and 
 |---|---|
 | No devices listed when adding the integration | Check the MQTT integration is configured and points at the same broker; the device must have connected and sent its retained discovery |
 | Entities stay `unknown` | Confirm the `dev_id` case matches the topics exactly; `system/state` is published by master / standalone units only |
-| Card not found | The integration injects the frontend module at startup — hard-refresh the browser if you see a stale version |
-| TOU write returns `10` | The device is not in `tou_plan` mode. Call `hoymiles.set_ems_mode` first |
-| Log: `Invalid config for [switch.mqtt]` | The firmware republished its own outdated payload on reconnect; the patch lands milliseconds later. Harmless if the entity works |
-| Log: `mode: textarea` / `does not generate unique IDs` | The first is a stale firmware leftover that this integration cleans up automatically; the second affects devices this integration does not manage and needs a firmware update |
+| A card is missing | The Control page only draws what the device announces. A function this model does not have has no card by design |
+| Card not found / old version | The integration injects the frontend modules at startup — hard-refresh the browser (`Ctrl` + `F5`) |
+| TOU save says the device did not accept the plan | The receipt was not `0`. Check that the unit is healthy, then read the plan and send it again; day plans mapped from no weekday are ignored by the device |
+| Log: `Invalid config for [switch.mqtt]` | The firmware republished an outdated payload on reconnect; the integration corrects it moments later. Harmless if the entity works |
 | Switch state shows `unknown` | By design — the entity is optimistic because the hardware has no readable on/off state |
-| All entities `unavailable` | The device is not pushing. `quick/state` silence for 2 minutes marks it offline |
-| After adding a `state_topic`, the entity does not follow | Home Assistant does not rebuild subscriptions for existing entities — do a **full restart** |
-| A cloud-downloaded integration does nothing | Check the minimum version requirement, or fall back to "copy files + restart" |
-
-More troubleshooting, including HACS icon and release quirks, is in
-**[DEPLOY.md](DEPLOY.md)**.
+| All entities `unavailable` | The device is not pushing; two minutes of silence marks it offline |
+| Entities do not follow after an update | Do a **full restart** of Home Assistant, not just a config-entry reload |
 
 ---
-
-## Repository layout
-
-```
-hoymiles-ha/
-├── hacs.json                     HACS metadata
-├── README.md                     this file (English)
-├── README.zh-Hans.md             Chinese edition
-├── DEPLOY.md                     release / maintenance runbook
-├── docs/
-│   ├── CARDS.md                  full card option reference
-│   └── ARCHITECTURE.md           MQTT topics, discovery patches, entity model
-├── scripts/                      brand artwork generator
-└── custom_components/hoymiles/
-    ├── __init__.py               entry point / frontend asset registration
-    ├── manifest.json
-    ├── const.py                  topic templates, constants, reply codes
-    ├── mqtt_util.py              MQTT publish/subscribe + device auto-discovery
-    ├── coordinator.py            push-based DataUpdateCoordinator + availability
-    ├── discovery_override.py     firmware discovery payload patching
-    ├── sensor.py                 state sensors + TOU echo/ack sensors
-    ├── binary_sensor.py          heating states
-    ├── number.py                 per-phase output power
-    ├── config_flow.py            device discovery & setup
-    ├── options_flow.py           TOU configuration wizard
-    ├── services.py               hoymiles.* services
-    ├── services.yaml
-    ├── strings.json
-    ├── translations/             en / zh-Hans
-    ├── brand/                    icon.png + logo.png
-    └── www/                      the eight Lovelace cards (JS)
-```
 
 ## License
 
