@@ -186,6 +186,13 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # the state topic of the firmware's (otherwise optimistic) select.
         self._ems_mode_state: str | None = None
         self._ems_mode_command_time = 0.0
+        # When the last **authoritative** mode report (`event/state`) arrived.
+        # ``system/state`` is a five minute snapshot and can be built before a
+        # mode command was applied, yet reach us minutes later - measured, it
+        # made the picker snap back to `general` a while after a switch to
+        # `tou_plan`.  Zero means "no event report yet", which keeps the lagging
+        # snapshot in charge for a firmware that does not send the event.
+        self._ems_mode_event_at = 0.0
         # What the System view of the generated dashboard should look like for
         # this unit: ``True`` to keep it, ``False`` when it is a slave.  ``None``
         # until the device reports `role` (§32) - unknown keeps the page.
@@ -842,15 +849,39 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.async_set_updated_data(dict(self.data))
 
     async def _async_sync_ems_mode_state(self, mode: str, authoritative: bool = False) -> None:
-        """Follow the mode the device actually reports in system/state.
+        """Follow the mode the device actually reports.
 
-        ``authoritative`` marks the state event (the firmware pushes it when the
-        mode really changes) and is kept for the call sites; both kinds of report
-        are treated the same now, because either one can have been queued before
-        a command we just sent was applied - see the guard below.
+        Two sources carry it and they are not equal:
+
+        * ``event/state`` - §32, pushed the moment something changes.  This is
+          the truth, and it is what ``authoritative`` marks.
+        * ``system/state`` - §45, a snapshot every five minutes.  It can have
+          been built *before* a mode command was applied and still reach us
+          minutes later, so it may only ever **confirm** the mode.  Measured on
+          MSA-280519991122: after switching to ``tou_plan`` the picker snapped
+          back to ``general`` a while later, because one such snapshot outranked
+          the event that had already said ``tou_plan``.
+
+        A contradicting snapshot is therefore ignored once an event report has
+        been seen.  Nothing is lost: the device pushes the event whenever the
+        mode really changes (including a change made in the vendor app), so a
+        genuine switch still arrives through the authoritative path.
         """
-        _ = authoritative
         if mode not in EMS_MODES:
+            return
+        if authoritative:
+            self._ems_mode_event_at = time.monotonic()
+        elif (
+            self._ems_mode_event_at
+            and self._ems_mode_state in EMS_MODES
+            and mode != self._ems_mode_state
+        ):
+            _LOGGER.debug(
+                "Ignoring the lagging system/state mode %s for %s - event/state says %s",
+                mode,
+                self.dev_id,
+                self._ems_mode_state,
+            )
             return
 
         # Remember what the unit says it is running.  The virtual-meter counter
@@ -1840,8 +1871,7 @@ decisive.
 
             if key == SRC_EVENT:
                 # The state event is authoritative and current - §32 says it is
-                # pushed the moment a state changes.  Unlike ``system/state`` it
-                # does not lag behind a command, so no echo guard is applied.
+                # pushed the moment a state changes.
                 #
                 # The capability flags are the one thing worth keeping when the
                 # device goes quiet: they describe the hardware, not a reading,
@@ -1856,7 +1886,25 @@ decisive.
                     self.hass.async_create_task(self._async_write_sankey_store())
                 mode = payload.get("ems_mode")
                 if isinstance(mode, str) and mode in EMS_MODES:
-                    self.hass.async_create_task(self._async_sync_ems_mode_state(mode, True))
+                    # ``retain`` is the one thing that separates a live report
+                    # from a leftover: the retained copy of ``event/state`` is
+                    # the snapshot the unit left on the broker at its last boot,
+                    # and a **mode command does not refresh it**.  Measured on
+                    # MSA-280519991122 (2026-11-30): it had been running
+                    # ``tou_plan`` for minutes, while the retained payload still
+                    # said ``general`` - feeding that back into the select is
+                    # exactly why the picker snapped back after every switch.
+                    # Only a live push may move the mode.
+                    if getattr(msg, "retain", False):
+                        _LOGGER.debug(
+                            "Ignoring the retained event/state mode %s for %s",
+                            mode,
+                            self.dev_id,
+                        )
+                    else:
+                        self.hass.async_create_task(
+                            self._async_sync_ems_mode_state(mode, True)
+                        )
 
                 # §32 `role` decides whether the generated dashboard keeps its
                 # System view: a **slave** has no system-level readings of its
