@@ -23,9 +23,11 @@ discovery patches, the entity model and the availability logic.
 | `config_flow.py` | Device discovery and setup |
 | `options_flow.py` | TOU configuration wizard |
 | `services.py` / `services.yaml` | The `hoymiles.*` services |
+| `dashboard.py` | Generates the bundled System / Device / Control dashboard |
+| `ws_api.py` / `http_api.py` | Frontend helpers (capability list, optional charts, region) |
 | `strings.json` / `translations/` | UI strings (`en`, `zh-Hans`) |
 | `brand/` | `icon.png` (256×256) and `logo.png` (657×256) |
-| `www/` | The eight Lovelace cards, plain ES modules |
+| `www/` | The ten Lovelace cards, plain ES modules |
 
 ## Topic model
 
@@ -46,7 +48,7 @@ the integration does not invent one. It subscribes:
 | `homeassistant/+/<dev_id>/config` | The firmware's own discovery payloads | on connect |
 
 Everything is per the *Hoymiles Micro Storage MQTT Protocol Development Guide
-V0.5.1*.
+V0.6.7*.
 
 ## Division of labour with the firmware's discovery
 

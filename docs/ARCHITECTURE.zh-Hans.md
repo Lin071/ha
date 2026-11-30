@@ -22,9 +22,11 @@
 | `config_flow.py` | 设备发现与接入 |
 | `options_flow.py` | TOU 配置向导 |
 | `services.py` / `services.yaml` | `hoymiles.*` 服务 |
+| `dashboard.py` | 生成随附的 System / Device / Control 仪表板 |
+| `ws_api.py` / `http_api.py` | 前端辅助接口（能力清单、可选曲线、时区） |
 | `strings.json` / `translations/` | 界面文案（`en`、`zh-Hans`） |
 | `brand/` | `icon.png`（256×256）与 `logo.png`（657×256） |
-| `www/` | 八张 Lovelace 卡片（纯 ES module） |
+| `www/` | 十张 Lovelace 卡片（纯 ES module） |
 
 ## 话题模型
 
@@ -42,7 +44,7 @@
 | `hoymiles/<dev_id>/tou_plan/status` | 当前计划上报 | 按需 |
 | `homeassistant/+/<dev_id>/config` | 固件自己的 discovery 报文 | 连接时 |
 
-全部依据《禾迈微储 MQTT 协议开发指南 V0.5.1》。
+全部依据《禾迈微储 MQTT 协议开发指南 V0.6.7》。
 
 ## 与固件 discovery 的分工
 
