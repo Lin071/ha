@@ -17,7 +17,10 @@
  * branches stay grey.  A branch whose entity does not exist (a slave unit has
  * no system level values) is left out entirely, together with its connector.
  *
- * Sign conventions, all from the 1 s `quick/state` payload:
+ * Sign conventions, all taken from the 5 min payloads (`system/state` for the
+ * storage schematic, `device/state` for a micro inverter) - never from the 1 s
+ * `quick/state`, because every card and curve on the same tab is built from the
+ * 5 min frames and a diagram running on its own clock contradicts them:
  *   sys_grid_p  > 0  drawing from the grid, < 0 feeding back
  *   sys_pv_p / sys_pv2_p / sys_load_p / sys_sp_p > 0 consuming or producing
  *   battery     < 0  charging (the firmware treats power into the unit as -)
@@ -26,7 +29,8 @@
  * working offline on a Raspberry Pi.
  *
  * Data sources (plain entity states, no recorder required):
- *   system_pv_power (sys_pv_p)             PV1 production           [W]
+ *   system_plug_power (sys_plug_p)         PV1 on the System tab     [W]
+ *   system_pv_power (sys_pv_p)             PV1 production (storage)  [W]
  *   system_pv2_power (sys_pv2_p)           PV2 production           [W]
  *   system_battery_power                   battery, negative=charge [W]
  *   system_soc                             battery state of charge  [%]
@@ -1377,6 +1381,21 @@ function _hmPowerFlowRegister() {
     return 1;
   }
 
+  /**
+   * Entities probed to decide whether the device is offline.
+   *
+   * Every entity of an offline device is `unavailable` at once (the
+   * integration's coordinator sets that from its own verdict), so any *one* of
+   * these would do - but a card whose config names a device that publishes no
+   * such entity would then never be labelled. A short list of entities every
+   * body in this family publishes is the honest middle ground: the answer is
+   * "every one of these is unavailable", and a device that is merely missing a
+   * field still reports at least one of them.
+   *
+   * `rssi` is first because it is the one the corner badge itself is about.
+   */
+  const OFFLINE_PROBE_KEYS = ["rssi", "pv1_power", "grid_port_power", "system_pv_power"];
+
   /* ------------------------------------------------------------------ *
    * Card
    * ------------------------------------------------------------------ */
@@ -1435,28 +1454,63 @@ function _hmPowerFlowRegister() {
     static get styles() {
       return css`
         :host { display: block; }
-        ha-card { padding: 10px 12px 6px; overflow: hidden; }
+        /* The schematic inside is an SVG with a viewBox and height: auto
+           (see the svg rule below), so it already scales with the card in
+           both directions.  The header is not: its chips are text, and text
+           sized in px stays the same physical size while the drawing beside it
+           grows, which made the header look pinned to a different scale at
+           either end of the card's range.  Making the card an inline-size
+           container lets the header below be sized in cqw - hundredths of the
+           card's own width - so the two scale together.  The px value is stated
+           first in every rule: a browser without container queries keeps the
+           previous look.  No backtick characters in here either, for the same
+           reason spelled out above the .role rule below. */
+        ha-card { padding: 10px 12px 6px; overflow: hidden;
+                  container-type: inline-size; position: relative; }
         .head { display: flex; align-items: center; gap: 8px;
+                gap: clamp(4px, 2cqw, 8px);
                 justify-content: space-between; margin: 2px 4px 4px; }
+        /* The card carries a corner badge (see .health): the title shifts right
+           just enough to clear it, and only when the badge is actually drawn -
+           the System tab has no alarm entity, so its header keeps the full
+           width.  Both values are in cqw so the clearance scales with the card
+           exactly like the badge itself does. */
+        .head.corner { padding-left: 22px; padding-left: clamp(16px, 5.4cqw, 22px); }
         .head.bare { justify-content: flex-end; }
-        .hname { font-size: 20px; font-weight: 600;
+        .hname { font-size: 20px;
+                 font-size: clamp(13px, 4.4cqw, 20px); font-weight: 600;
                  color: var(--primary-text-color); letter-spacing: 0.2px; }
-        .hname .dev { font-size: 13px; font-weight: 400; opacity: 0.65;
-                      margin-left: 6px; }
-        .hright { display: flex; align-items: center; gap: 14px; flex: none; }
+        .hname .dev { font-size: 13px;
+                      font-size: clamp(9px, 2.9cqw, 13px);
+                      font-weight: 400; opacity: 0.65;
+                      margin-left: 6px; margin-left: clamp(3px, 1.4cqw, 6px); }
+        .hright { display: flex; align-items: center; gap: 14px;
+                  gap: clamp(6px, 3cqw, 14px); flex: none; }
         .signal { display: inline-flex; align-items: center; gap: 6px;
-                  font-size: 13.5px; color: var(--secondary-text-color);
+                  gap: clamp(3px, 1.4cqw, 6px);
+                  font-size: 13.5px; font-size: clamp(10px, 3cqw, 13.5px);
+                  color: var(--secondary-text-color);
                   font-variant-numeric: tabular-nums; }
-        .signal .bars { display: block; width: 22px; height: 18px; flex: none; }
+        .signal .bars { display: block; width: 22px; height: 18px; flex: none;
+                        width: clamp(14px, 5cqw, 22px);
+                        height: clamp(12px, 4.2cqw, 18px); }
+        /* Offline: the crossed-out glyph, muted rather than red.  It is a fact
+           to notice, not a fault to alarm about - the red triangle is reserved
+           for real alarms. */
+        .signal.off { color: var(--secondary-text-color); }
         .chip { display: inline-flex; align-items: center; gap: 6px;
-                font-size: 14px; color: var(--primary-text-color); }
+                gap: clamp(3px, 1.4cqw, 6px);
+                font-size: 14px; font-size: clamp(10px, 3.1cqw, 14px);
+                color: var(--primary-text-color); }
         /* The role chip: every role the firmware reports gets one (see
            _roleChip), so it is coloured quietly - it states a fact, it is not
            a warning.  A stand-alone unit is the quietest of the three because
            it is also the commonest.  No backtick characters in here: this
            whole block is a template literal, so a stray one would end the
            string early. */
-        .role { font-size: 12.5px; line-height: 1; padding: 4px 8px;
+        .role { font-size: 12.5px; font-size: clamp(9px, 2.8cqw, 12.5px);
+                line-height: 1; padding: 4px 8px;
+                padding: clamp(2px, 0.9cqw, 4px) clamp(5px, 1.8cqw, 8px);
                 border-radius: 999px; border: 1px solid currentColor;
                 font-weight: 500; opacity: 0.8; white-space: nowrap; }
         .role.master { color: var(--primary-color); }
@@ -1469,14 +1523,24 @@ function _hmPowerFlowRegister() {
                    both of that page's shapes: half of the row while faults
                    are listed beside it, and the whole row once they are not. */
                 margin: 0 auto; }
-        /* Health badge in the corner of the schematic.  It sits *over* the
-           drawing rather than in the header because the header is about the
-           device (name, role, signal) and this is about its condition: a green
-           tick when the alarm sensor reports nothing, a red lamp when it does.
-           Nothing is drawn at all when the card has no alarm entity, so the
-           System tab - which has no single device to ask - shows no badge. */
-        .health { position: absolute; left: 2px; top: 0; display: inline-flex;
-                  align-items: center; gap: 5px; font-size: 12.5px;
+        /* Device condition badge, at the card's own top-left corner.
+           It sits *over* everything rather than inside the header because the
+           header is about the device (name, role, signal) and this is about its
+           condition: a green tick when the alarm sensor reports nothing, a red
+           lamp when it does.  It used to hang off the drawing's corner instead,
+           which meant its position moved whenever the schematic was capped or
+           centred; anchoring it to the card puts it at the extreme top-left at
+           every size.  Nothing is drawn at all when the card has no alarm
+           entity, so the System tab - which has no single device to ask - shows
+           no badge. */
+        .health { position: absolute; left: 8px; top: 8px;
+                  left: clamp(5px, 2.2cqw, 8px);
+                  top: clamp(5px, 2.2cqw, 8px);
+                  z-index: 1;
+                  display: inline-flex;
+                  align-items: center; gap: 5px;
+                  gap: clamp(3px, 1.2cqw, 5px);
+                  font-size: 12.5px; font-size: clamp(9px, 2.8cqw, 12.5px);
                   font-weight: 600; line-height: 1;
                   /* No plate behind it: the badge sits straight on the card and
                      is the only coloured thing in the corner, exactly like the
@@ -1864,6 +1928,11 @@ function _hmPowerFlowRegister() {
         wkey(d.pvTotal),
         d.soc === null || d.soc === undefined ? "x" : num(d.soc).toFixed(2),
         d.status, d.rssi, d.packs,
+        /* A device going offline replaces the signal fan with the crossed-out
+           glyph and greys every number, and neither is a reading - without this
+           key the header would keep showing the last RSSI of a unit that has
+           already gone away. */
+        this._deviceOffline() ? "off" : "on",
         /* The role still changes the drawing: `solar2` decides whether a second
            DC input is read at all, and the role chip itself is part of the
            header.  `plug` no longer gates any branch - the system schematic
@@ -1929,7 +1998,8 @@ function _hmPowerFlowRegister() {
       const plan = [];
       for (const route of routes) {
         /* A merge bar is not a run: the two halves of a split input already
-           carry a streak each up to it, and a third one crawling down the bar
+           carry a streak each - and now run them along their own half of the
+           bar to the junction - so a third one crawling down the whole bar
            would claim the energy travels along the bar rather than gathering
            on it.  Same reason the junction in the storage schematic has no
            streak of its own. */
@@ -2180,12 +2250,13 @@ function _hmPowerFlowRegister() {
 
     /** Collect everything the drawing needs in one pass. */
     _data() {
-      // The five branches the schematic draws all come from the 1 s
-      // `quick/state` payload, i.e. the `system_*` entities the integration
-      // creates: pv1 = sys_pv_p, pv2 = sys_pv2_p, grid = sys_grid_p,
-      // lamp = sys_load_p, smart plug = sys_sp_p. `null` means the field is
-      // absent (a slave unit does not carry the system level values) and that
-      // node is left out.
+      // The five branches the schematic draws come from the `system_*`
+      // entities the integration creates: pv1 = sys_pv_p, pv2 = sys_pv2_p,
+      // grid = sys_grid_p, lamp = sys_load_p, smart plug = sys_sp_p.  Those
+      // entities read the 5 min `system/state` topic, which is the cadence of
+      // the whole page - the gauges and the history curves below the diagram
+      // step with it too.  `null` means the field is absent (a slave unit does
+      // not carry the system level values) and that node is left out.
       //
       // A **slave** in a master/slave pair is exactly that case: protocol §32
       // 「状态事件」 reports `has_meter: false` for it, so the firmware has
@@ -2195,31 +2266,34 @@ function _hmPowerFlowRegister() {
       // dashes; a master or a single unit never reaches these fallbacks because
       // its system level values are present.
       const ev = this._eventInfo();
-      /* 光伏1 is **the generation of the devices in this system**.  There are
-         two candidate fields and they measure different ends of the same wire:
-         `sys_pv_p` (`system_pv_power`) is the DC side - what the panels fed
-         *into* the units - while `sys_plug_p` (`system_plug_power`) is what the
-         installation delivered at its AC terminals.  Measured on the same
-         second, `sys_pv_p` 133.3 W against `sys_plug_p` 100.6 W, the difference
-         being the units' own conversion and standby losses.
+      /* 光伏1 on the System tab is `sys_plug_p` - the sensor
+         `system_plug_power`, i.e. what the installation delivers at its AC
+         terminals as the device itself reports it.  This is the number the
+         vendor app puts on its front page and the one a power set-point is
+         verified against, so the diagram shows it verbatim.
 
-         A micro inverter's system view shows the AC figure, because that is the
-         number the vendor app puts on its front page, the one the device itself
-         echoes back when a power set-point is verified, and the one the 功率
-         curve beside this card is drawn from (`lovelace.py`).  Keeping the
-         drawing on the DC field would have made the two disagree by ~25 W on a
-         130 W roof, which reads as a bug.
+         Do not re-derive this value.  Earlier revisions swapped in the
+         integration's own multi-unit sum (`plant_pv_power`) and later the
+         5 min frame's `pvs[].p` total; both are legitimate *other* figures
+         (DC side, per-unit sum) but neither is what this node is asked to
+         show, and each swap silently changed a number the user reads against
+         the vendor app.  `plant_pv_power` still exists as an entity for
+         anyone who wants the summed DC figure - it is just not this node.
 
-         The storage schematic keeps `sys_pv_p`: there the PV branch leads into
-         the battery, where the DC figure is the one that balances.
+         `system_pv_power` (`sys_pv_p`, the DC side) stays as the single
+         fallback for an installation that publishes no `sys_plug_p`.
 
-         The fallback to this unit's own `pv1_power` is kept, and only this one:
-         a slave publishes no system level figures at all, and that unit *is* a
-         device in the system, so its own first input is a true (if partial)
-         sample of the same quantity - the same kind of number, measured
-         smaller.  It never turns into a different concept. */
+         The storage schematic keeps `sys_pv_p`: there the PV branch leads
+         into the battery, where the DC figure is the one that balances.
+
+         The last fallback, this unit's own `pv1_power`, is kept and only
+         this one: a slave publishes no system level figures at all, and that
+         unit *is* a device in the system, so its own first input is a true
+         (if partial) sample of the same quantity - the same kind of number,
+         measured smaller.  It never turns into a different concept. */
       const pvSource = this._isInverterSystem()
-        ? (this._read("system_plug_power", null) ?? this._read("system_pv_power", null))
+        ? (this._read("system_plug_power", null)
+           ?? this._read("system_pv_power", null))
         : this._read("system_pv_power", null);
       const pv = pvSource ?? this._read("pv1_power", null);
       /* 光伏2 is a **different quantity and has no device-side counterpart**:
@@ -2248,22 +2322,29 @@ function _hmPowerFlowRegister() {
          the two extra entities exist on every model and simply stay `unknown`
          where the port is absent.
 
-         These entities are 1 s: `pv<n>_power` prefers `quick/state["pv<n>_p"]`
-         and only falls back to the 5 min `pvs[].p` when that field is missing.
-         That is what lets the Device tab follow the same second-by-second rate
-         as the System tab - a slave unit has no meter and therefore no system
-         level data at all, so the Device tab has to stand on its own. */
+         These entities carry the 5 min `device/state` reading, and only it:
+         `pv<n>_power` reads `pvs[].p` from that frame.  It used to prefer the
+         1 s `quick/state["pv<n>_p"]` copy of the same number, which made this
+         node re-render every second while every other figure on the page - the
+         port gauges, the energy counters, the history curve printed directly
+         below the diagram - stepped once per frame.  The diagram and the card
+         underneath it therefore disagreed for all but an instant of every five
+         minutes, which is the 「和下面的卡片在显示方面对齐」 report.
+
+         One source for both, then.  The node can now be up to five minutes
+         behind the unit, which is exactly as far behind as the curve below it,
+         so the two never contradict each other. */
       const pvPorts = [];
       for (let i = 1; i <= IV_PV_MAX; i += 1) {
         pvPorts.push(this._read(`pv${i}_power`, null));
       }
       /* Every input added up, as the firmware's own strings report them.  The
          Device tab of a one-input body draws that body's *whole* DC side, and
-         `pv1_power` alone is not it: a `1650` publishes two inputs on
-         ``quick/state`` even though it exposes one connector, and its
-         ``device/state`` carries the same split in ``pvs[]``.  Measured on
-         three of them over 45 s: `pv1_p` 4.8 against `pv2_p` 4.8, 4.3/4.3 and
-         4.0/4.0 - the firmware mirrors the single MPPT into both fields.
+         `pv1_power` alone is not it: a `1650` publishes two inputs - in the
+         5 min `device/state` as two `pvs[]` entries - even though it exposes
+         one connector.  Measured on three of them over 45 s: `pv1_p` 4.8
+         against `pv2_p` 4.8, 4.3/4.3 and 4.0/4.0 - the firmware mirrors the
+         single MPPT into both fields.
 
          Summing that mirror therefore reports twice the real DC power, which is
          exactly what was asked for and what the vendor app shows for this body:
@@ -2334,30 +2415,28 @@ function _hmPowerFlowRegister() {
 
       const neg = (v) => (v === null || v === undefined ? null : -v);
       const onGrid5 = this._read("grid_on_power_5_min", null);
-      const onGrid1s = this._read("grid_on_power", null);
-      /* The 1 s AC port reading of a micro inverter: `quick/state["grid_on_p"]`,
-         i.e. the `grid_port_power` entity.  The very same number is repeated in
-         the 5 min `device/state` as `grid[0].p`, which is what
-         `grid_on_power_5_min` carries, so the fast and the slow reading describe
-         one physical port and must agree in sign.
+      /* The unit's own AC port, positive = energy leaving the unit.
 
-         They are *compared* rather than assumed, because a firmware reporting
-         the port from the opposite end of the wire would otherwise draw the
-         arrow backwards on every unit in the field.  The 5 W guard keeps the
-         comparison from firing while a unit idles, and nothing is cached, so a
-         real disagreement is corrected again on the next render.  Reading this
-         instead of the 5 min value is what lets the 并网端口 node keep up with
-         the System tab instead of trailing it by up to five minutes. */
+         Read from `grid_on_power_5_min`, i.e. `grid[0].p` in the 5 min
+         `device/state` frame, and **not** from the 1 s `grid_port_power`.  The
+         PV node beside it reads `pvs[].p` from that same frame, and sourcing
+         this one from the fast topic put the two halves of one drawing on two
+         clocks: the AC node re-rendered every second against a PV node that
+         only stepped once per frame, which reads as the two nodes disagreeing
+         rather than as one of them being fresher.
+
+         The 1 s value is still consulted, but only when the slow frame carries
+         no AC reading at all - a unit minutes after a reboot publishes
+         `grid[0].p` as unknown while `grid_on_p` is already live, and a dash on
+         the diagram is a worse answer than a slightly fresher number.  It is a
+         gap filler, never the normal path.
+
+         The sign comparison that used to live here is gone with it: it existed
+         because the two readings could report the port from opposite ends of
+         the wire, but with both now taken from the same frame there is only one
+         number left to trust, so there is nothing to reconcile. */
       const onGridFast = this._read("grid_port_power", null);
-      let gridPort;
-      if (onGridFast !== null) {
-        const disagree = onGrid5 !== null
-          && Math.abs(onGridFast) > 5 && Math.abs(onGrid5) > 5
-          && Math.sign(onGridFast) !== Math.sign(onGrid5);
-        gridPort = disagree ? -onGridFast : onGridFast;
-      } else if (onGrid1s !== null) gridPort = onGrid1s;
-      else if (onGrid5 !== null) gridPort = onGrid5;
-      else gridPort = neg(this._read("system_grid_power", null));
+      const gridPort = onGrid5 ?? onGridFast ?? neg(this._read("system_grid_power", null));
 
       // Battery is the one node without a `sys_` counterpart at the system
       // level, so it keeps the usual system → device fallback. A pure micro
@@ -2408,6 +2487,12 @@ function _hmPowerFlowRegister() {
            two (see `_svgSystem`).  `true` or "not reported" keeps the two-node
            layout - the same "unknown ⇒ draw as before" rule `solar2` follows. */
         meter: ev.meter,
+        /* Whether a smart socket is fitted, straight from §32.  `false` removes
+           the 智能插座 branch even though the firmware publishes
+           `sys_sp_p: 0.0` for it - see `_svgSystem`'s `showPlug`.  `true` or
+           "not reported" keeps it, so an older firmware that never sends the
+           flag is drawn the way it always was. */
+        plug: ev.plug,
       };
     }
 
@@ -2574,10 +2659,16 @@ function _hmPowerFlowRegister() {
       const d = this._data();
       const temp = this._temperature();
       const showName = this._showName();
+      /* The corner badge is drawn straight on the card now, so the header has
+         to step aside for it.  Asked once, and answered from the same function
+         the badge itself uses, so the two can never disagree about whether the
+         corner is occupied. */
+      const corner = this._alarmCount() != null;
 
       return html`
         <ha-card>
-          <div class="head ${showName ? "" : "bare"}">
+          ${this._healthChip()}
+          <div class="head ${showName ? "" : "bare"} ${corner ? "corner" : ""}">
             ${showName ? html`
               <div class="hname">
                 ${esc(this._text(this._config.title) || this._t("My Home", "我的家"))}
@@ -2593,7 +2684,6 @@ function _hmPowerFlowRegister() {
             </div>
           </div>
           <div class="wrap" style=${this._wrapStyle()}>
-            ${this._healthChip()}
             ${this._untrusted(this._svg(d))}
           </div>
         </ha-card>
@@ -2775,8 +2865,21 @@ function _hmPowerFlowRegister() {
      * RSSI shown in the top right corner: the same four-bar Wi-Fi icon the
      * battery card uses, plus the raw dBm reading.  Hidden when the device
      * reports no signal value, and switchable off with ``show_rssi: false``.
+     *
+     * An **offline** device gets the crossed-out Wi-Fi glyph instead, and it
+     * wins over ``show_rssi``: "the signal could not be read" is the single
+     * most useful thing the corner can say, and hiding it behind an option
+     * meant for decluttering would leave the header looking merely quiet while
+     * every number in the drawing was stale.
      */
     _signal(d) {
+      if (this._deviceOffline()) {
+        return html`
+          <div class="signal off" title=${this._t("Device offline", "设备离线")}>
+            ${this._untrusted(this._signalOff())}
+            <span>${this._t("Offline", "离线")}</span>
+          </div>`;
+      }
       if (this._config.show_rssi === false) return null;
       const rssi = d.rssi;
       if (rssi === null || !Number.isFinite(rssi)) return null;
@@ -2792,6 +2895,56 @@ function _hmPowerFlowRegister() {
           ${this._untrusted(this._signalBars(bars))}
           <span>${rssi.toFixed(0)} dBm</span>
         </div>`;
+    }
+
+    /**
+     * True when the device behind this card is not reporting.
+     *
+     * Home Assistant marks every entity of an offline device `unavailable` -
+     * the integration's coordinator sets exactly that from its own verdict - so
+     * the card does not need a separate connectivity sensor.  The rule is
+     * deliberately "**every** entity that exists is unavailable" rather than
+     * "any value is missing": a single `unknown` is normal on a device that has
+     * simply never published that field (a slave has no system level figures at
+     * all), while a device that has gone away makes all of them unavailable at
+     * once.
+     *
+     * ``seen`` guards the empty case: a card whose entities have not been
+     * created yet (first load, or a dashboard generated before the device was
+     * added) is not offline, it is simply unknown - and must not be labelled.
+     */
+    _deviceOffline() {
+      if (!this._hass || !this._hass.states) return false;
+      let seen = 0;
+      for (const key of OFFLINE_PROBE_KEYS) {
+        const entityId = this._resolveEntity(key, "sensor");
+        if (!entityId) continue;
+        const state = this._hass.states[entityId];
+        if (!state) continue;
+        seen += 1;
+        if (String(state.state) !== "unavailable") return false;
+      }
+      return seen > 0;
+    }
+
+    /**
+     * The crossed-out Wi-Fi glyph: the same three arcs and dot as the signal
+     * icon, plus a slash.  Drawn in the muted text colour rather than the
+     * theme's error red - an offline inverter is a fact to notice, not a fault
+     * to alarm about, and the card already has a red triangle for real alarms.
+     */
+    _signalOff() {
+      const color = "var(--disabled-text-color, #b6bcc4)";
+      return `<svg class="bars" width="22" height="18" viewBox="0 0 22 18"`
+        + ` xmlns="http://www.w3.org/2000/svg" aria-hidden="true"`
+        + ` fill="none" stroke="${color}" stroke-width="1.8"`
+        + ` stroke-linecap="round">`
+        + "<path d=\"M2.2 6.1a13 13 0 0 1 17.6 0\"/>"
+        + "<path d=\"M5.4 9.5a8.4 8.4 0 0 1 11.2 0\"/>"
+        + "<path d=\"M8.6 12.9a3.9 3.9 0 0 1 4.8 0\"/>"
+        + `<circle cx="11" cy="15.7" r="1.15" fill="${color}" stroke="none"/>`
+        + "<path d=\"M2.6 1.4 19.4 16.6\"/>"
+        + "</svg>";
     }
 
     /**
@@ -3002,9 +3155,11 @@ function _hmPowerFlowRegister() {
           kind: "bus",
           id: "pv-bus",
           power: value,
-          /* The merge bar itself, drawn but never animated: the two ring runs
-             each carry their streak right up to one end of it, and the trunk
-             picks the total up from the middle.  See `_beamPlan`. */
+          /* The merge bar itself, drawn but given no streak of its own.  Each
+             ring's run now travels its own half of the bar (see the ring nodes
+             below), so a third streak crawling down the whole bar would only
+             claim that the energy moves *along* the bar rather than gathering
+             on it.  The grey stroke stays because it is the visible join. */
           beam: false,
           route: `M${busX} ${cyTop} V${cyBot}`,
         });
@@ -3026,9 +3181,19 @@ function _hmPowerFlowRegister() {
             x: IV_SPLIT_X,
             y: cy,
             power: value,
-            /* Ring rim -> the bus.  The bus vertical already covers the join,
-               so the run simply stops on it. */
-            route: `M${IV_SPLIT_X + NODE_R} ${cy} H${busX}`,
+            /* Ring rim -> along the merge bar -> the junction, as **one**
+               continuous run.  It used to stop dead on the bar, with the bar
+               itself excluded from the animation, so the streak vanished at
+               the end of the horizontal lead and only reappeared on the single
+               merged run out of the middle - a visible hop for a reader
+               following the energy, which is exactly what this drawing is for.
+               Adding `V${centre}` makes the travel path a real polyline:
+               horizontally from the ring to the bar, down (or up) the bar to
+               the junction, and the merged lead then continues from that same
+               point.  The bar keeps its own grey stroke and still draws no
+               streak of its own - `beam: false` - because the two halves now
+               carry one each, right up to where they meet. */
+            route: `M${IV_SPLIT_X + NODE_R} ${cy} H${busX} V${centre}`,
           });
         }
       }
@@ -3373,6 +3538,27 @@ function _hmPowerFlowRegister() {
        * 智能插座 shares the junction with 电网, 负载 and 光伏2: it is a socket on
        * the same AC bus the grid and the house hang from, so it belongs on that
        * node rather than on a wire of its own. */
+      /* What this installation can actually see.  Decided here, above the
+         route list, because both of these now *remove* a connector instead of
+         only blanking its number.
+
+         `merged` - §32 「状态事件」 reports `has_meter: false`, so the firmware
+         has no way to tell the grid from the house: 电网 and 负载 are one node,
+         the lumped 「电网&负载」, and a 负载 terminal of its own would be a
+         second reading of a border this unit cannot see.  It is therefore not
+         drawn at all (see `_nodes`).
+
+         `showPlug` - a smart socket is *hardware*, and the firmware says
+         whether it is fitted (`has_plug`).  A unit without one publishes
+         `sys_sp_p: 0.0` anyway - measured, on a master that reports
+         `has_plug: false` - so reading the number alone drew an idle
+         「智能插座」 on an installation that has no socket at all.  The branch
+         is kept only when the firmware says the socket exists *and* it has
+         reported a figure; `has_plug` not reported at all counts as "unknown ⇒
+         draw it", the same rule `solar2` follows. */
+      const merged = d.meter === false;
+      const showPlug = present(d.smartPlug) && d.plug !== false;
+
       const routes = [
         { id: "pv", d: g.pvRoute, power: d.pv,
           color: COLORS.pv, reverse: num(d.pv) < 0,
@@ -3388,12 +3574,17 @@ function _hmPowerFlowRegister() {
           color: num(d.grid) > 0 ? COLORS.grid : COLORS.grid_out,
           reverse: num(d.grid) < 0,
           stage: stageRight(num(d.grid) < 0) },
-        { id: "load", d: g.loadRoute, power: d.load,
+        /* 负载 is only drawn when the installation can meter: with no meter the
+           lumped node above already carries the house, and a second 负载 ring
+           would claim a distinction the firmware cannot make.  With a meter it
+           is always drawn - at every sign, including the negative one - because
+           it is a terminal of the installation, not a value.  See `merged`. */
+        ...(merged ? [] : [{ id: "load", d: g.loadRoute, power: d.load,
           color: COLORS.load, reverse: num(d.load) >= 0,
-          stage: stageRight(num(d.load) >= 0) },
-        { id: "plug", d: g.plugRoute, power: d.smartPlug,
+          stage: stageRight(num(d.load) >= 0) }]),
+        ...(showPlug ? [{ id: "plug", d: g.plugRoute, power: d.smartPlug,
           color: COLORS.sp, reverse: num(d.smartPlug) >= 0,
-          stage: stageRight(num(d.smartPlug) >= 0) },
+          stage: stageRight(num(d.smartPlug) >= 0) }] : []),
         ...(this._isInverterSystem() ? [] : [{ id: "pv2", d: PV2_ROUTE, power: d.pv2,
           color: COLORS.pv6, reverse: num(d.pv2) < 0,
           stage: stageRight(num(d.pv2) < 0) }]),
@@ -3406,15 +3597,6 @@ function _hmPowerFlowRegister() {
          draws it.  It keeps the 电网 slot and its straight connector, which is
          the one that already runs to the junction.
 
-         The 负载 branch is **not** removed alongside it.  It is a different
-         quantity from a different source (`grid_on_p` of this unit vs. the
-         plant's `sys_load_p`), and 负载 is a terminal of the installation
-         rather than a view of the grid - dropping it left the house with no
-         load at all on every unit that cannot meter, which is the one thing
-         the picture is supposed to show.  Its diagonal connector still ends on
-         the junction, so it hangs off the same common node as 光伏 / 电网 /
-         智能插座.
-
          `true` - and "not reported", which is what an older firmware gives -
          leaves the two-node layout exactly as it is, the same "unknown ⇒ draw
          as before" rule `solar2` follows.
@@ -3424,7 +3606,6 @@ function _hmPowerFlowRegister() {
          `< 0` means the unit is drawing from the lump, `> 0` that it is pushing
          energy into it.  That inversion is why the colours are picked from the
          sign here instead of from `d.grid` like the two-node branch does. */
-      const merged = d.meter === false;
       /* What the lumped 「电网&负载」 node carries.  `system_load_power` (protocol
          `sys_load_p`) is the *plant's* own load and is the figure the vendor app
          prints on that node, so it wins whenever the installation reports it.
@@ -3464,8 +3645,13 @@ function _hmPowerFlowRegister() {
          every load switched off, it reports a few tenths of a watt of noise in
          whichever direction the last sample landed (`-0.6 W` measured on an idle
          installation).  Anything inside the dead band is simply an unlit branch,
-         not a folded one. */
+         not a folded one.
+
+         A unit **without a meter** never folds: `sys_load_p` on such a unit is
+         not a measurement of the house at all, and the 负载 branch it would be
+         folded from is not drawn.  See `merged`. */
       const foldedLoad = this._isInverterSystem()
+        && !merged
         && present(d.load)
         && num(d.load) < -FOLD_DEAD_BAND;
       const pvValue = foldedLoad ? num(d.pv) + Math.abs(num(d.load)) : d.pv;
@@ -3494,6 +3680,11 @@ function _hmPowerFlowRegister() {
            in rather than recomputed in `_nodes` so the node and its connector
            can never disagree about which reading they show. */
         gridLoadValue: merged ? lumped : undefined,
+        /* Whether the 智能插座 node exists at all: a unit with no socket fitted
+           publishes `sys_sp_p: 0.0` and used to draw an idle socket beside the
+           grid.  `_svgSystem` already dropped its connector; the ring goes with
+           it, so the two layers cannot disagree. */
+        plug: showPlug,
         /* The row centres and caption offsets of the profile chosen above, so
            the rings land on the ends of the connectors that were just built. */
         geometry: g,
@@ -3677,18 +3868,33 @@ function _hmPowerFlowRegister() {
         node(NODE_COL_R, geo.rowTop, "grid", working(d.grid),
           reading(d.grid), caption, inverterSystem);
       }
-      /* 负载 is drawn in **both** layouts and at every sign, including the
-         negative one.  A negative reading means the house is exporting, and
+      /* 负载 is drawn only when the installation can actually meter.  With a
+         meter it is drawn in **both** layouts and at every sign, including the
+         negative one: a negative reading means the house is exporting, and
          those watts are already credited to 光伏 (`_svgSystem` passes the
          combined figure as `opts.pvValue`) - but that is a change to a
          *number*, not a reason to take a terminal out of the schematic.  The
          branch is part of the installation, so it stays, carrying its own
-         (negative) reading.  On a unit that cannot meter it keeps its place
-         next to the lumped node as well: see `_svgSystem`. */
-      node(NODE_COL_M, geo.rowBot, "load", working(d.load),
-        reading(d.load), t("Load", "负载"));
-      node(NODE_COL_R, geo.rowBot, "plug", working(d.smartPlug),
-        reading(d.smartPlug), t("Smart Plug", "智能插座"));
+         (negative) reading.
+
+         Without a meter (`d.meter === false`) there is no 负载 ring at all: the
+         lumped 「电网&负载」 node above *is* the house, and drawing a second ring
+         beside it would claim a distinction the firmware explicitly says it
+         cannot make.  The same condition removes the connector in `_svgSystem`,
+         so the two layers stay in step. */
+      if (d.meter !== false) {
+        node(NODE_COL_M, geo.rowBot, "load", working(d.load),
+          reading(d.load), t("Load", "负载"));
+      }
+      /* The smart socket is hardware, so it is drawn only when the installation
+         has one: `opts.plug` comes from `has_plug` (§32) plus a reported
+         reading.  A unit without a socket publishes `sys_sp_p: 0.0` regardless,
+         and drawing that zero put an idle socket on an installation that has
+         none. */
+      if (opts.plug) {
+        node(NODE_COL_R, geo.rowBot, "plug", working(d.smartPlug),
+          reading(d.smartPlug), t("Smart Plug", "智能插座"));
+      }
 
       return parts.join("");
     }

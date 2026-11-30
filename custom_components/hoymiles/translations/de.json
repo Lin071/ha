@@ -36,6 +36,15 @@
           "reboot": "Gerät neu starten"
         }
       },
+      "device": {
+        "title": "Geräteeinstellungen",
+        "menu_options": {
+          "region": "Region",
+          "charts": "Optionale Gerätekurven",
+          "set_mode": "EMS-Modus setzen",
+          "reboot": "Gerät neu starten"
+        }
+      },
       "day_plan": {
         "title": "Tagesplan",
         "description": "Wähle den Tagesplan (day1..day8) und die Anzahl seiner Zeitsegmente (max. 12).",

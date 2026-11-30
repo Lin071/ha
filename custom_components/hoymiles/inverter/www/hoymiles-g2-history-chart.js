@@ -305,6 +305,58 @@ function _hmHistoryRegister() {
     return Number.isFinite(parsed) ? parsed : 0;
   }
 
+  /**
+   * How much a counter gained in one statistics bucket.
+   *
+   * `change` is the recorder's own per-bucket growth and used to be taken as
+   * the answer.  On a counter the *device* publishes that is right, but
+   * ``plant_pv_energy_total`` is not one: it is derived here in Home Assistant
+   * as the sum of the members' ``et`` readings, so a single member dropping out
+   * of the sum for a moment makes the published value fall and come back.  The
+   * recorder reads that dip as a meter reset and books the whole recovery as
+   * freshly produced energy, so the month tile read **150.7 kWh** while the six
+   * counters underneath it had grown by **31.3 kWh** - the phantom spikes were
+   * 65 817 Wh and 79 876 Wh, always at a regional midnight, i.e. exactly one
+   * member's share of the plant.
+   *
+   * `state` is immune to that: it is a *level*, and the fluctuation happened
+   * inside a bucket, so the bucket's first and last readings do not see it.  A
+   * bucket therefore cannot have produced more than its level rose, so when
+   * both are available the smaller of ``change`` and the level's rise wins.
+   * The level is only allowed to *lower* the answer, never to raise it: a
+   * bucket in which the counter was reset has a level that did not rise at all
+   * (or fell), and there ``change`` is the only figure that copes with it.
+   *
+   * ``prev`` is the previous bucket's level, or ``null`` for the first one.
+   */
+  function bucketGrowth(hit, prev, scale) {
+    const change = hit && hit.change != null ? hit.change : null;
+    const level = hit && hit.state != null ? hit.state : null;
+    const rise = level != null && prev != null ? level - prev : null;
+    if (change == null) return rise != null && rise > 0 ? rise * scale : 0;
+    if (rise != null && rise > 0 && rise < change) return rise * scale;
+    return change * scale;
+  }
+
+  /**
+   * How much a run of statistics rows gained in total - `bucketGrowth()` over
+   * every adjacent pair, for the month / year / lifetime tiles, which are read
+   * as one lump rather than drawn bucket by bucket.
+   */
+  function growthOf(rows) {
+    let total = 0;
+    let prev = null;
+    for (const row of rows || []) {
+      if (!row) continue;
+      total += bucketGrowth(row, prev, 1);
+      if (row.state != null) {
+        const value = Number(row.state);
+        if (Number.isFinite(value)) prev = value;
+      }
+    }
+    return total;
+  }
+
   function esc(text) {
     return String(text == null ? "" : text).replace(/[&<>"']/g, (ch) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -519,6 +571,10 @@ function _hmHistoryRegister() {
         _error: { type: String },
         _hover: { type: Number },
         _selected: { type: Number },
+        /* Which curves the legend has switched off, as series indices.
+           Only used by ``legend_mode: "toggle"`` cards (see `_toggleMode`);
+           the older ``"highlight"`` behaviour lives in `_selected`. */
+        _hidden: { type: Object },
         _remoteTime: { type: Number },
         _vbW: { type: Number },
         _zoom: { type: Object },
@@ -537,6 +593,11 @@ function _hmHistoryRegister() {
       this._error = null;
       this._hover = -1;
       this._selected = -1;
+      /* ``null`` means "nothing switched off yet": every curve starts visible
+         in the toggle mode, and the set is only materialised on the first
+         click so a card the user never touched keeps the original highlight
+         behaviour's exact rendering. */
+      this._hidden = null;
       this._remoteTime = null;
       /* Month / year / lifetime energy tiles, filled by `_fetchTotals()`. */
       this._totals = null;
@@ -903,6 +964,73 @@ function _hmHistoryRegister() {
     _sName(s) {
       if (!s) return "";
       return this._text(s.name != null ? s.name : s.entity) || "";
+    }
+
+    /**
+     * Every statistic id one series reads.
+     *
+     * A series normally names a single entity.  A **plant** series names one
+     * per unit of the installation instead, because the firmware publishes the
+     * whole-installation readings from whichever unit currently holds the
+     * master role: ``system_plug_power``, ``system_grid_power`` and
+     * ``system_load_power`` do not exist on a slave at all (verified - five of
+     * the six units on the test installation have no statistics row for them),
+     * so a series bound to a single ``entity`` loses everything recorded before
+     * the role moved to a different unit.  Reading the same key from every unit
+     * and stitching them here is what keeps the curve continuous across a
+     * master/slave switchover.
+     *
+     * ``entity`` is kept first when both are present, so a card written by an
+     * older release - or one the user edited by hand - behaves exactly as
+     * before.
+     */
+    _seriesIds(s) {
+      if (!s) return [];
+      const list = Array.isArray(s.entities) ? s.entities.filter(Boolean) : [];
+      if (!list.length) return s.entity ? [s.entity] : [];
+      return s.entity && !list.includes(s.entity) ? [s.entity, ...list] : list;
+    }
+
+    /**
+     * How the ids of one series are combined into a single value.
+     *
+     * ``"first"`` (the default) takes the first id that has a reading for a
+     * bucket, which is right for a measurement exactly one unit publishes at a
+     * time: 光伏 / 电网 / 负载 power.
+     *
+     * ``"sum"`` adds them, which is right for a counter every unit keeps
+     * separately: ``pv_energy_total`` is each unit's own lifetime yield and the
+     * installation's total is their sum.  It has to be the *sum* and not the
+     * plant entity - on a slave ``plant_pv_energy_total`` is that unit's own
+     * figure rather than the installation's, so stitching the plant entity
+     * across a switchover would make the curve collapse to the new master's
+     * share instead of continuing the installation's.
+     */
+    _seriesAggregate(s) {
+      return s && s.aggregate === "sum" ? "sum" : "first";
+    }
+
+    /**
+     * Does this series plot the energy it gained *inside* the window?
+     *
+     * ``pv_energy_total`` is a *level*: a lifetime counter that started at zero
+     * the day the unit was commissioned.  Drawn as a curve over a single day it
+     * therefore opened at whatever it had already accumulated and rose by that
+     * day's production - a unit that had made 4 558 Wh before the day began
+     * drew a curve from 4 558 to 4 559 Wh, i.e. a flat line, and the day's own
+     * contribution was a rounding error on it.  The card said "the lifetime
+     * total, on that day" instead of the question it was asked: 当日系统发电量.
+     *
+     * With ``plot: "growth"`` the series starts at 0 and *adds* each bucket's
+     * own contribution, so the curve ends on the amount produced inside the
+     * window - the same shape as 今日发电量, whose sensor resets itself at
+     * midnight and therefore needs nothing special.
+     *
+     * A plain measurement (W, V) must never carry it: watts have no start to
+     * measure growth from.
+     */
+    _growth(s) {
+      return !!(s && s.plot === "growth");
     }
 
     /* --------------------------- time windows --------------------------- */
@@ -1324,7 +1452,14 @@ function _hmHistoryRegister() {
         return;
       }
 
-      const ids = this._config.series.map((s) => s.entity).filter(Boolean);
+      /* Every id every series reads, deduplicated: a plant series names one
+         entity per unit, and asking for them in a single request means one
+         round trip and one `start`/`end` pair, which is what lets the rows be
+         stitched together per bucket further down. */
+      const ids = [];
+      for (const s of this._config.series) {
+        for (const id of this._seriesIds(s)) if (!ids.includes(id)) ids.push(id);
+      }
       const { start, end } = this._window();
       const token = ++this._token;
       const periods = this._periods();
@@ -1355,7 +1490,13 @@ function _hmHistoryRegister() {
           if (token !== this._token) return; // a newer request won
           period = candidate;
           rows = result;
-          const first = rows && rows[ids[0]];
+          /* Any id answering is enough to consider the period usable.  It used
+             to be `rows[ids[0]]` alone, which a plant series breaks: its first
+             id is one particular unit and a unit that is not the master has no
+             row at all, so a perfectly well answered window would have been
+             demoted to a coarser period - or reported as empty. */
+          const answered = !!rows
+            && ids.some((id) => Array.isArray(rows[id]) && rows[id].length > 0);
           /* Any row at all is enough to keep the finer granularity. Requiring
              *more* than six rows used to demote the whole day to hourly buckets
              through the first hours of the morning - the sparse stretch is
@@ -1363,7 +1504,7 @@ function _hmHistoryRegister() {
              still in progress drew hour-wide steps until well past dawn.
              An empty result still falls through, which is what keeps a range
              whose 5 minute statistics were already purged on hourly buckets. */
-          if (Array.isArray(first) && first.length > 0) break;
+          if (answered) break;
         }
 
         /* The rows may have come back from a fallback period - a sensor whose
@@ -1417,8 +1558,9 @@ function _hmHistoryRegister() {
      */
     async _fetchTotals() {
       const series = (this._config && this._config.series) || [];
-      const id = series[0] && series[0].entity;
-      if (!id || !this._hass || typeof this._hass.callWS !== "function") return;
+      const first = series[0];
+      const ids = this._seriesIds(first);
+      if (!ids.length || !this._hass || typeof this._hass.callWS !== "function") return;
       const now = new Date();
       /* "This month" and "this year" are the *region's* months and years, so the
          growth read out of the lifetime counter matches the 「今日」 / 「本月」 tiles
@@ -1437,17 +1579,27 @@ function _hmHistoryRegister() {
          per day would pull ten thousand of them out of the recorder on every
          repaint of the card. */
       const sum = async (from, to, period) => {
+        /* Both `state` and `change` are asked for: `change` alone is not
+           trustworthy on a plant counter (see `growthOf()`), and `state` alone
+           cannot see a bucket compiled from a single row.  They cost the same
+           request. */
         const result = await this._hass.callWS({
           type: "recorder/statistics_during_period",
           start_time: from.toISOString(),
           end_time: to.toISOString(),
-          statistic_ids: [id],
+          statistic_ids: ids,
           period,
-          types: ["change"],
+          types: ["state", "change"],
         });
-        const rows = (result && result[id]) || [];
+        /* A plant counter reads one id per unit and the tiles describe the
+           installation, so the members are added up here exactly like the
+           bars are - otherwise the three tiles would describe the unit that
+           happens to hold the master role while the curve above them describes
+           the whole roof.  A ``"first"`` series (a measurement only one unit
+           publishes) keeps the old behaviour and only reads its first id. */
+        const use = this._seriesAggregate(first) === "sum" ? ids : ids.slice(0, 1);
         let total = 0;
-        for (const row of rows) total += num(row.change);
+        for (const id of use) total += growthOf((result && result[id]) || []);
         return total;
       };
       /* Same fallback as the chart itself, and for the same reason: a recently
@@ -1462,14 +1614,50 @@ function _hmHistoryRegister() {
         const second = await sum(from, to, fine);
         return second > 0 ? second : first;
       };
+      /* The lifetime tile is *not* a sum of growth: it is the counter itself, so
+         it reads the last `state` of every member and adds those readings up.
+         Summing `change` over an epoch-wide window looks equivalent and is not -
+         the recorder clips such a window to the rows it still retains and hands
+         back a couple of days, so the tile printed this month's growth and
+         matched the other two exactly.  `state` is a level, so the buckets never
+         have to be added up: only the newest one of each member is read. */
+      const latest = async () => {
+        /* Only the newest reading is wanted, so the window is a few days wide
+           instead of the whole century: a level needs no history behind it and
+           this query runs again on every repaint. */
+        const since = new Date(now.getTime() - 7 * 24 * 3600 * 1000);
+        const result = await this._hass.callWS({
+          type: "recorder/statistics_during_period",
+          start_time: since.toISOString(),
+          end_time: now.toISOString(),
+          statistic_ids: ids,
+          /* Days are plenty: the newest day bucket already carries today's
+             reading, and asking for anything finer would return thousands of
+             idle rows just to look at the last one. */
+          period: "day",
+          types: ["state"],
+        });
+        const use = this._seriesAggregate(first) === "sum" ? ids : ids.slice(0, 1);
+        let total = 0;
+        let found = false;
+        for (const id of use) {
+          const rows = (result && result[id]) || [];
+          for (let i = rows.length - 1; i >= 0; i -= 1) {
+            const value = Number(rows[i].state);
+            if (Number.isFinite(value)) {
+              total += value;
+              found = true;
+              break;
+            }
+          }
+        }
+        return found ? total : 0;
+      };
       try {
         const [month, year, life] = await Promise.all([
           sumWithFallback(monthStart, now, "day", "hour"),
           sumWithFallback(yearStart, now, "month", "day"),
-          /* The lifetime window is a quarter of a century wide, so its fallback
-             steps to weeks rather than days: the sum is the same number, but a
-             few hundred rows instead of a few thousand on every repaint. */
-          sumWithFallback(epoch, now, "month", "week"),
+          latest(),
         ]);
         if (token !== this._totalToken) return;
         this._totals = {
@@ -1539,19 +1727,49 @@ function _hmHistoryRegister() {
       const timeSet = new Set();
       const bySeries = series.map((s) => {
         const map = new Map();
-        for (const row of (result[s.entity] || [])) {
-          const t = num(row.start);
-          if (since != null && t + bucketMs <= since) continue;
-          /* `mean` first, then `state`: a measured quantity reports `mean`,
-             a total_increasing counter (energy) only reports `state`. Never
-             fall through to `sum`, which is a lifetime running total and would
-             plot an ever-climbing diagonal. */
-          const v = row.mean != null ? num(row.mean)
-            : row.state != null ? num(row.state)
-              : null;
-          const change = row.change != null ? num(row.change) : null;
-          map.set(t, { v, change, state: row.state != null ? num(row.state) : null });
-          timeSet.add(t);
+        /* A plant series reads one id per unit; the same bucket then arrives
+           once per unit, and how those readings combine is what
+           `_seriesAggregate()` decides. */
+        const ids = this._seriesIds(s);
+        const aggregate = this._seriesAggregate(s);
+        for (const id of ids) {
+          for (const row of (result[id] || [])) {
+            const t = num(row.start);
+            if (since != null && t + bucketMs <= since) continue;
+            /* `mean` first, then `state`: a measured quantity reports `mean`,
+               a total_increasing counter (energy) only reports `state`. Never
+               fall through to `sum`, which is a lifetime running total and would
+               plot an ever-climbing diagonal. */
+            const v = row.mean != null ? num(row.mean)
+              : row.state != null ? num(row.state)
+                : null;
+            const change = row.change != null ? num(row.change) : null;
+            const state = row.state != null ? num(row.state) : null;
+            const seen = map.get(t);
+            if (!seen) {
+              map.set(t, { v, change, state });
+              timeSet.add(t);
+              continue;
+            }
+            /* 光伏 / 电网 / 负载 power: exactly one unit publishes the
+               installation's figure at a time, so the first id that answered
+               wins and a later unit reporting the same stretch (the switchover
+               bucket, or a unit that has just been promoted) fills a hole
+               instead of overwriting a real reading. */
+            if (aggregate !== "sum") {
+              if (seen.v == null && v != null) seen.v = v;
+              if (seen.change == null && change != null) seen.change = change;
+              if (seen.state == null && state != null) seen.state = state;
+              continue;
+            }
+            /* 发电量: `pv_energy_total` is each unit's own lifetime counter, so
+               the installation's total is their sum.  Absent members contribute
+               nothing rather than zeroing the sum - a unit that has not
+               reported this bucket is missing, not at 0. */
+            if (v != null) seen.v = (seen.v || 0) + v;
+            if (change != null) seen.change = (seen.change || 0) + change;
+            if (state != null) seen.state = (seen.state || 0) + state;
+          }
         }
         return map;
       });
@@ -1595,27 +1813,37 @@ function _hmHistoryRegister() {
       // device did not report produced no energy, and carrying the previous
       // bar over would draw a day of production that never happened.
       const holds = this._holdsGaps();
-      const values = bySeries.map((map) => {
+      const values = bySeries.map((map, index) => {
+        /* A lifetime counter is drawn as the energy it gained *inside* the
+           window, not as the level it had reached - see `_growth()`.  It starts
+           at 0 and rises by every bucket's own contribution, which is the same
+           shape 今日发电量 has (that sensor zeroes itself at midnight) and what
+           makes a day view say 「今天发了多少」 instead of 「这个表转到了多少」. */
+        const growth = this._growth(series[index]);
         let last = 0;
         let prevState = null;
+        let grown = 0;
         return times.map((t) => {
           const hit = map.get(bucketOf.has(t) ? bucketOf.get(t) : t);
           if (bars) {
             if (!hit) return 0;
-            if (hit.change != null) {
-              prevState = hit.state;
-              return hit.change * scale;
+            /* `bucketGrowth()` rather than `change` alone: see its comment for
+               why a plant counter's `change` can book a member dropping out of
+               the sum as a day of production.  It also carries the growth of
+               `state` forward, so the reset case still draws. */
+            const bar = bucketGrowth(hit, prevState, scale);
+            if (hit.state != null) prevState = hit.state;
+            return bar;
+          }
+          if (growth) {
+            if (hit) {
+              grown += bucketGrowth(hit, prevState, scale);
+              if (hit.state != null) prevState = hit.state;
             }
-            if (hit.state != null && prevState != null) {
-              const delta = hit.state - prevState;
-              prevState = hit.state;
-              // A counter that went backwards was reset; the recorder's own
-              // `change` handles that, a hand-computed difference cannot, so
-              // the bucket is dropped rather than drawn as a negative bar.
-              return delta >= 0 ? delta * scale : 0;
-            }
-            prevState = hit.state != null ? hit.state : prevState;
-            return 0;
+            /* A hole contributes nothing, so the curve stays where it was
+               instead of falling back to zero - a counter does not lose the
+               energy it made while the gateway was away. */
+            return grown;
           }
           if (hit && hit.v != null) {
             last = hit.v * scale;
@@ -1992,9 +2220,40 @@ function _hmHistoryRegister() {
 
     /**
      * Legend rows. They are real Lit elements (not `_untrusted` markup) because
-     * they carry click handlers; each one toggles its curve's highlight.
+     * they carry click handlers.
+     *
+     * Two behaviours, chosen per card by ``legend_mode``:
+     *
+     * - ``"highlight"`` (the default, and what every opt-in card keeps):
+     *   clicking one entry emphasises that curve and dims the others.  Exactly
+     *   one can be emphasised, which makes "which of these is which?" a readable
+     *   question on a card that draws a dozen overlapping measurements.
+     * - ``"toggle"``: each entry is an independent on/off switch for its curve.
+     *   Clicking a lit entry turns that curve *off* and dims the chip; clicking
+     *   it again turns it back on.  Several can be off at once, and every entry
+     *   starts lit - so the card opens showing everything and the reader
+     *   subtracts what they do not want, which is how the vendor app's own
+     *   legend works.
+     *
+     * The toggle mode is scoped to the four cards the generator passes it to
+     * (System 功率, Device 各光伏端口功率 / 电网电压 / 今日发电量).  The opt-in
+     * curves under 「更多数据」 are deliberately left on the highlight behaviour:
+     * they are added one at a time by the reader, and a switch that could hide a
+     * curve they just asked for would fight the switch that added it.
      */
     _legend() {
+      if (this._toggleMode()) {
+        const hidden = this._hiddenSet();
+        return html`
+          <div class="legend">
+            ${this._config.series.map((s, i) => html`
+              <span class="li ${hidden.has(i) ? "off" : "on"}"
+                title=${this._t("Click to show/hide this curve", "点击显示/隐藏该曲线")}
+                @click=${(e) => { e.stopPropagation(); this._toggleSeries(i); }}>
+                <i class="dot" style="background:${s.color}"></i>${this._sName(s)}
+              </span>`)}
+          </div>`;
+      }
       const selected = this._selected;
       return html`
         <div class="legend">
@@ -2005,6 +2264,17 @@ function _hmHistoryRegister() {
               <i class="dot" style="background:${s.color}"></i>${this._sName(s)}
             </span>`)}
         </div>`;
+    }
+
+    /** True when this card's legend entries are independent on/off switches. */
+    _toggleMode() {
+      return !!(this._config && this._config.legend_mode === "toggle");
+    }
+
+    /** The series indices currently switched off, as a `Set` (never null). */
+    _hiddenSet() {
+      if (!this._toggleMode() || !this._hidden) return new Set();
+      return this._hidden;
     }
 
     _svg(data) {
@@ -2162,7 +2432,14 @@ function _hmHistoryRegister() {
         : toX;
 
       let areas = "";
+      /* Curves switched off in the toggle-mode legend are dropped here rather
+         than drawn faintly.  The axis domain is deliberately *not* recomputed
+         from what is left: hiding 负载 must not rescale 光伏, or every entry the
+         reader switches would slide the others up and down.  So the plot keeps
+         its grid and only loses the ink. */
+      const hidden = this._hiddenSet();
       layers.forEach((layer, index) => {
+        if (hidden.has(index)) return;
         const color = layer.series.color;
         const isSel = sel === index;
         const dim = sel >= 0 && !isSel;
@@ -2210,6 +2487,31 @@ function _hmHistoryRegister() {
           for (let i = 0; i < times.length; i += 1) {
             if (Math.abs(top[i] - base[i]) > 1e-9) { flat = false; break; }
           }
+          /* A mirrored axis splits every curve into a positive and a negative
+             band, and a reading that never crosses zero leaves the other band
+             empty.  Stroking that empty band drew a second line along the zero
+             axis in the series colour, on top of the `.zero` rule that is
+             already there - so a card whose curves all stayed positive showed
+             two lines at 0 W and read as if the curve had been drawn twice.
+             An empty band is therefore dropped whenever its sibling carries the
+             series: the zero axis belongs to the axis, not to a series.
+             The exception is a series that is flat on *both* sides - every
+             bucket zero, or a channel honestly reading 0 W - which still strokes
+             its edge below.  Dropping that one too would make a channel the
+             device really reported as 0 look exactly like one the card failed to
+             load, and the legend would list a curve that was nowhere on the
+             card. */
+          const sibling = side === "pos" ? layer.neg : layer.pos;
+          let siblingInk = false;
+          if (sibling) {
+            for (let i = 0; i < times.length; i += 1) {
+              if (Math.abs(sibling.top[i] - sibling.base[i]) > 1e-9) {
+                siblingInk = true;
+                break;
+              }
+            }
+          }
+          if (flat && siblingInk) continue; 
           /* A series that never leaves its base - every bucket zero, or a band
              stacked on a sibling that happened to equal it - is skipped as a
              filled *area* but never as a *line*.  Dropping it entirely made a
@@ -2888,13 +3190,20 @@ function _hmHistoryRegister() {
          "0.0 kWh" under a device that simply never reported that day. */
       const unreported = !!(data.holes && data.holes[i]);
       const noData = this._t("no data", "无数据");
+      /* A curve switched off in the toggle-mode legend is gone from the plot, so
+         it must be gone from the readout as well: a number the reader cannot see
+         a curve for is exactly the kind of stale row that makes a tooltip
+         untrustworthy.  The faded rows of the highlight mode stay, because there
+         they *are* drawn - just dimmed. */
+      const hidden = this._hiddenSet();
       const rows = data.values.map((vals, k) => ({
         color: this._config.series[k].color,
         name: this._sName(this._config.series[k]),
         value: vals[i],
         missing: unreported,
         faded: this._selected >= 0 && this._selected !== k,
-      }));
+        gone: hidden.has(k),
+      })).filter((row) => !row.gone);
 
       const lineH = 17;
       const boxW = 210;
@@ -2987,6 +3296,29 @@ function _hmHistoryRegister() {
     /** Select a series by legend index; `-1` clears the highlight. */
     _selectSeries(index) {
       this._selected = this._selected === index ? -1 : index;
+      this.requestUpdate();
+    }
+
+    /**
+     * Switch one curve on or off, in the ``legend_mode: "toggle"`` cards.
+     *
+     * Independent of `_selectSeries`: every entry is its own switch, several can
+     * be off at once, and the state starts empty (everything visible).  A curve
+     * switched off is not drawn at all - it is removed from `data.layers`, the
+     * axis and the tooltip too, so the remaining curves use the whole card
+     * instead of sharing it with a dimmed ghost.  Switching the *last* visible
+     * curve off is allowed and leaves the plot empty with its axes in place: it
+     * is an honest answer to "show me none of these", and it gives the reader a
+     * way back by simply ticking one again.
+     */
+    _toggleSeries(index) {
+      const next = new Set(this._hiddenSet());
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      this._hidden = next;
+      /* The highlight belongs to the other mode; carrying one into this one
+         would leave a curve the reader just switched back on half dimmed. */
+      this._selected = -1;
       this.requestUpdate();
     }
 

@@ -1411,12 +1411,10 @@ function _hmControlRegister() {
         return null;
       };
       const pcPick = pick(pc, saved.power_ctrl);
-      if (pcPick) {
-        const { lo, hi } = this._powerRange();
-        this._powerCtrl = String(this._clamp(pcPick.value, lo, hi));
-        any = true;
-      }
       const opPick = pick(op, saved.output_power);
+      /* `output_power` is seeded **first** on purpose: the power-control ceiling
+         is that value, so seeding it afterwards would clamp the power slider
+         against a stale (or empty) ceiling and quietly lose a valid draft. */
       if (opPick) {
         const b = this._bounds("output_power", 100, 2000);
         this._outputPower = String(this._clamp(opPick.value, b.lo, b.hi));
@@ -1427,6 +1425,11 @@ function _hmControlRegister() {
            bound, which is the only value the device is certain to accept, but
            that is a drawing position and is never published on its own. */
         this._outputPower = "";
+      }
+      if (pcPick) {
+        const { lo, hi } = this._powerRange();
+        this._powerCtrl = String(this._clamp(pcPick.value, lo, hi));
+        any = true;
       }
       /* Nothing was ever sent for power control: start it at the output power,
          which is the wattage the device already holds by default. Leaving the
@@ -2081,6 +2084,11 @@ function _hmControlRegister() {
       const value = this._draftNumber(this._outputPower);
       if (value === null) { this._showToast(this._t("Invalid value", "数值无效"), true); return; }
       this._remember({ output_power: value });
+      /* The power-control ceiling is `output_power`'s value, so a newly sent
+         output power must pull the power-control draft down with it. Otherwise
+         the row would still display, and be able to send, a value above the
+         ceiling the user just chose. */
+      this._capPowerCtrl(value);
       this._publish(this._topic("number/<dev_id>/output_power/set"), String(value),
         `${this._t("Output Power", "输出功率")} ${value} W`);
     }
@@ -2912,22 +2920,30 @@ function _hmControlRegister() {
 
     /** The range the power-control slider offers for **this one unit**.
      *
-     * Both bounds are `power_ctrl`'s own declaration, and nothing else.  That is
-     * the entity the row writes to, so its `min` / `max` is by definition the
-     * range the firmware will accept for that write - the slider can neither
-     * offer a value the device would clamp away nor hide one it would take.
+     * The lower bound is `power_ctrl`'s own declaration, and nothing else. That
+     * is the entity the row writes to, so its `min` is by definition the value
+     * the firmware will accept for that write. The lower bound is meaningful:
+     * `0` on an inverter, which curtails to nothing; negative on a storage
+     * unit, which charges.
      *
-     * The lower bound is meaningful: `0` on an inverter, which curtails to
-     * nothing; negative on a storage unit, which charges.
+     * The upper bound follows **输出功率 / Output Power**. Whatever the output
+     * power row currently holds is the ceiling this slider offers: a unit that
+     * has been told to deliver at most 800 W cannot usefully be asked to curtail
+     * to 1200 W, so the track ends where the output does. The ceiling is
+     * re-derived on every render, so it tracks the output row live - both the
+     * committed value and a value still being dragged.
      *
-     * `output_power` is deliberately **not** consulted any more.  It is a
-     * different setting (the installation-level output ceiling, which a `master`
-     * publishes on behalf of the whole set) and its declared `max` is `6000` on
-     * a `master` - five to six times what one box can deliver.  Dragging the
-     * power slider to the far end then sent a set-point the unit cannot hold, so
-     * the row looked broken instead of look useful.  `_outputItem` still shows,
-     * and writes, `output_power`'s own range - the two rows are separate
-     * settings and are now drawn from separate declarations.
+     * It is still clamped by `power_ctrl`'s declared `max`, because the
+     * firmware rejects anything above it. Earlier history, preserved because
+     * this reversed it twice: the declared `max` of `output_power` (not its
+     * value) was used here once, and on a `master` that is `6000` - five to six
+     * times what one box can hold - so the slider sent a set-point the unit
+     * could not keep. Using the output *value* has no such problem: it is by
+     * definition within the output entity's own range.
+     *
+     * `_outputItem` still shows, and writes, `output_power`'s own declared
+     * range - the two rows remain separate settings with separate bounds; this
+     * one merely stops above the other.
      *
      * The fallback only applies when the entity is genuinely absent - before its
      * first discovery, or on a device that publishes no `power_ctrl` object -
@@ -2936,11 +2952,51 @@ function _hmControlRegister() {
      */
     _powerRange() {
       const rated = this._ratedWatts();
-      return this._bounds(
+      const declared = this._bounds(
         "power_ctrl",
         rated === null ? -1000 : 0,
         rated === null ? 2000 : rated,
       );
+      const ceiling = this._outputCeiling(declared.hi);
+      // Never hand a degenerate range back: `_slider` divides by the span.
+      if (ceiling === null || ceiling <= declared.lo) {
+        return { lo: declared.lo, hi: declared.hi, capped: false };
+      }
+      return {
+        lo: declared.lo,
+        hi: ceiling,
+        capped: ceiling < declared.hi,
+      };
+    }
+
+    /** The power-control ceiling implied by the output-power draft, or `null`.
+     *
+     * `null` means "no opinion" - the output field is blank or unparsable - and
+     * the caller keeps its declared bound instead of guessing. `declaredHi`
+     * caps the result so the slider can never offer a value the firmware
+     * rejects.
+     */
+    _outputCeiling(declaredHi) {
+      const out = this._draftNumber(this._outputPower);
+      if (out === null) return null;
+      return Math.min(out, declaredHi);
+    }
+
+    /** Pull the power-control draft down to a new output-power value.
+     *
+     * Called when the output power is actually sent, so the two rows never
+     * disagree about the ceiling the user is looking at. A draft already at or
+     * below the ceiling is left untouched.
+     */
+    _capPowerCtrl(ceiling) {
+      const top = Number(ceiling);
+      if (!Number.isFinite(top)) return;
+      const cur = this._draftNumber(this._powerCtrl);
+      if (cur === null || cur <= top) return;
+      const { lo } = this._powerRange();
+      if (top <= lo) return;
+      this._powerCtrl = String(this._clamp(top, lo, top));
+      this.requestUpdate();
     }
 
     /** Sub-line of the EMS row: the mode shown, plus the device's own report when
@@ -2968,16 +3024,17 @@ function _hmControlRegister() {
          row it points at is not even rendered (`showEms` is false when the
          select is absent). */
       const ready = this._timerReady();
-      const { lo, hi } = this._powerRange();
+      const { lo, hi, capped } = this._powerRange();
       // The firmware declares the granularity itself and it differs per model
       // (0.1 W on a storage unit, 1 W on a micro inverter), so the slider must
       // follow the entity rather than assume the finer one.
       const step = this._step("power_ctrl", 0.1);
+      const rangeText = `${lo} ~ ${hi} W`;
       const sub = !ready
         ? this._t("Switch EMS to mqtt_ctrl first", "需先切到 mqtt_ctrl")
         : this._t(
-          `${lo} ~ ${hi} W, re-send at least once a minute`,
-          `${lo} ~ ${hi} W，需至少每分钟下发一次`,
+          `${rangeText}${capped ? " (output ceiling)" : ""}, re-send at least once a minute`,
+          `${rangeText}${capped ? "（上限=输出功率）" : ""}，需至少每分钟下发一次`,
         );
       return this._item({
         icon: this._icon("powerLimit"),
