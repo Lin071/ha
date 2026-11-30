@@ -36,6 +36,15 @@
           "reboot": "重启设备"
         }
       },
+      "device": {
+        "title": "设备设置",
+        "menu_options": {
+          "region": "地区",
+          "charts": "可选设备卡片",
+          "set_mode": "设置 EMS 模式",
+          "reboot": "重启设备"
+        }
+      },
       "day_plan": {
         "title": "日计划",
         "description": "选择要编辑的日计划 (day1..day8) 以及时间段数量（最多 12 段）。",

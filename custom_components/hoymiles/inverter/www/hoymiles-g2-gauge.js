@@ -469,18 +469,51 @@ function _hmGaugeRegister() {
            column has to carry two numbers without spending a whole card each.
            The row is centred vertically because the cell it lands in is usually
            half of a taller neighbour, and one line pinned to the top of that
-           box reads as a layout mistake rather than as a small tile. */
-        ha-card.compact { padding: 10px 16px; justify-content: center; }
-        .row { display: flex; align-items: center; gap: 10px; min-height: 26px; }
-        .row .name { font-size: 13.5px; font-weight: 500; flex: 1 1 auto;
+           box reads as a layout mistake rather than as a small tile.
+
+           Every size below is a clamp() over cqw - hundredths of this
+           card's own width - rather than a fixed px.  The tile lives in a
+           six-column cell of the sections grid (see _SYSTEM_TILES_COLUMNS),
+           which is ~110 px wide on a phone and ~190 px on a desktop, so a
+           single px size cannot serve both: sized for the desktop the readout
+           was wider than the card and painted over the name, and sized for the
+           phone it was unreadably small on a monitor.  container-type:
+           inline-size on the card is what makes cqw resolve against the
+           cell instead of the viewport - which is the point, because the cell
+           is what the user resizes when they drag the dashboard's layout.
+
+           Each rule states its old px value first: a browser without container
+           query support drops the clamp() and keeps exactly the previous
+           look instead of losing the declaration.  No backtick characters
+           anywhere in this block: it is a template literal, so a stray one
+           would end the string early. */
+        ha-card.compact { padding: 10px 16px; justify-content: center;
+                          container-type: inline-size; }
+        .row { display: flex; align-items: center; gap: 10px;
+               gap: clamp(4px, 3cqw, 10px); min-height: 26px; }
+        .row .name { font-size: 13.5px;
+                     font-size: clamp(10.5px, 5.2cqw, 13.5px);
+                     font-weight: 500; flex: 1 1 auto;
                      min-width: 0; overflow: hidden; text-overflow: ellipsis;
                      white-space: nowrap; }
-        .row .readout { margin: 0; flex: 0 0 auto; gap: 4px; }
-        .row .value { font-size: 26px; font-weight: 700; }
-        .row .unit { font-size: 13px; }
+        /* flex: 0 1 auto and not 0 0 auto: the readout may give way too, so a
+           value that cannot shrink any further (a long number, or a very
+           narrow cell) squeezes the name into an ellipsis *and* itself rather
+           than overflowing the card and painting over the name.  The minimum
+           size of the browser's font is the floor, and the clamp above keeps
+           the readout well inside the cell long before that. */
+        .row .readout { margin: 0; flex: 0 1 auto; min-width: 0;
+                        gap: 4px; gap: clamp(2px, 1.4cqw, 4px); }
+        .row .value { font-size: 26px;
+                      font-size: clamp(14px, 12cqw, 26px); font-weight: 700; }
+        .row .unit { font-size: 13px;
+                     font-size: clamp(9px, 5cqw, 13px); }
         .row .icon { flex: 0 0 auto; }
-        .row .icon .badge { width: 28px; height: 28px; }
-        .row .icon ha-icon { --mdc-icon-size: 18px; }
+        .row .icon .badge { width: 28px; height: 28px;
+                            width: clamp(17px, 13cqw, 28px);
+                            height: clamp(17px, 13cqw, 28px); }
+        .row .icon ha-icon { --mdc-icon-size: 18px;
+                             --mdc-icon-size: clamp(11px, 9cqw, 18px); }
       `;
     }
 

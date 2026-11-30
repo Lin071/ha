@@ -36,6 +36,15 @@
           "reboot": "Reboot device"
         }
       },
+      "device": {
+        "title": "Device settings",
+        "menu_options": {
+          "region": "Region",
+          "charts": "Optional device charts",
+          "set_mode": "Set EMS mode",
+          "reboot": "Reboot device"
+        }
+      },
       "day_plan": {
         "title": "Day plan",
         "description": "Choose which day plan (day1..day8) to edit and how many time segments it has (max 12).",

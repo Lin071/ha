@@ -245,12 +245,11 @@ _ROLE_SYSTEM_KEY = "g2_role_system_view"
 #                  since revision 18.  See
 #                  :func:`_migrate_system_tile_stack`
 #   29             that split is written as 27 + 9 instead of 36 + 12.  The
-#                  numbers are *tracks*, and ``hui-sections-view`` gives a
-#                  ``column_span: 4`` section only as many tracks as the view
-#                  actually fits - 36 on a 1440 px window, not the configured
-#                  48.  A schematic asking for 36 filled the row by itself and
-#                  pushed the tiles onto the next line; 27 + 9 sums to exactly
-#                  the row and keeps the ratio.  See
+#                  numbers are *tracks*, and this entry claimed
+#                  ``hui-sections-view`` gives a ``column_span: 4`` section only
+#                  36 of the configured 48 on a 1440 px window.  That claim was
+#                  wrong - see revision 33 - but 27 + 9 was still an
+#                  improvement on the flat 1:1 revision 28 had produced.  See
 #                  :func:`_migrate_system_tile_stack`
 #   30             revisions 23 to 29 are re-run over every dashboard, this time
 #                  recognising entity ids Home Assistant numbered (``_2``) and
@@ -278,8 +277,98 @@ _ROLE_SYSTEM_KEY = "g2_role_system_view"
 #                  scales the whole card (header, padding and drawing) instead of
 #                  leaving a small picture in a wide one.  See
 #                  :func:`_migrate_system_tile_stack`
+#   32             revision 31 is reverted back to 27 + 9: two thirds summed to
+#                  24 tracks of the row, so a third of it was left blank down
+#                  the right-hand side - the schematic sat in a card that
+#                  stopped short of the page edge while the page scrolled past
+#                  an empty strip.  See :func:`_migrate_system_tile_stack`
+#   33             the row is 48 tracks, not 36: 27 + 9 = 36 left a quarter of
+#                  it blank, which is the same defect revision 32 had just
+#                  undone at a smaller scale.  The pair becomes 36 + 12 = 48,
+#                  the same 3:1 ratio over the *whole* row.  See
+#                  :func:`_migrate_system_tile_stack`
+#   34             the schematic's ``max_width`` cap is dropped (``0`` = no cap)
+#                  now that its cell is wide enough to reach it.  Revision 33
+#                  widened the card to 1191 px but the SVG inside it stayed
+#                  pinned at the old 960 px, so the gap moved from beside the
+#                  card to inside it - 115 px of empty card on each side.  See
+#                  :func:`_migrate_system_tile_stack`
+#   35             the four comparison charts get a switch legend
+#                  (``legend_mode: "toggle"``) and the mirrored axis stops
+#                  stroking an empty half-band along the zero line.  The three
+#                  series of the System 功率 card are laid out as pos/neg bands
+#                  because the axis is mirrored, and a reading that never goes
+#                  negative left its negative band at exactly 0 - so a curve was
+#                  drawn *twice*: once at its value, once along the axis.  The
+#                  schematic also gets its 700 px cap back: revision 34 let the
+#                  drawing fill a 1191 px cell, which scaled a 700 px design to
+#                  170 %.  See :func:`_migrate_toggle_legends`,
+#                  :func:`_migrate_system_tile_stack` and
+#                  :mod:`hoymiles-g2-history-chart`
+#   36             the System tab's series are bound to the **whole
+#                  installation** instead of one unit, so a master/slave
+#                  switchover no longer erases the curve.  The firmware only
+#                  publishes ``system_plug_power`` / ``system_grid_power`` /
+#                  ``system_load_power`` from whichever unit holds the master
+#                  role - a slave has no statistics row for them at all - so a
+#                  series bound to one entity went blank for everything recorded
+#                  before the role moved.  Each of those series now lists the
+#                  same key on every member and the chart takes the first one
+#                  that answered; 发电量 moves from ``plant_pv_energy_total`` to
+#                  the members' own ``pv_energy_total`` with
+#                  ``aggregate: "sum"``, because the plant counter on a slave is
+#                  that unit's own share and would make the curve collapse at
+#                  the switchover.  See :func:`_migrate_plant_series`,
+#                  :func:`_installation_members` and
+#                  :mod:`hoymiles-g2-history-chart`
+#   37             revision 36's member list was wrong, so it is re-derived.
+#                  :func:`_installation_members` scans the registry for
+#                  ``<domain>_<serial>_pv_energy_total`` and strips that suffix
+#                  to recover the serial - but ``..._plant_pv_energy_total``
+#                  ends in it too, so every unit gained a phantom twin whose
+#                  "serial" was ``MSA-<serial>_plant``.  That string still
+#                  passes :func:`is_inverter_dev_id` (the PID is read from the
+#                  front), so the ghosts were accepted and the series ended up
+#                  listing ids that no entity ever answers to.  The plant
+#                  counter is now excluded explicitly, and this revision exists
+#                  purely to rewrite the series revision 36 already stored -
+#                  without a new number the corrected code would never run on
+#                  those dashboards again.  See
+#                  :func:`_installation_members`
+#   38             the System 发电量 card draws the **day's** production instead
+#                  of the lifetime meter, and its legend entry becomes a switch
+#                  like the cards beside it.  The card plots a lifetime counter
+#                  (``pv_energy_total`` summed over the installation), which is
+#                  invisible while the view draws bars - a bar is the recorder's
+#                  per-bucket ``change``, i.e. the energy made in that slot - but
+#                  a *curve* of the same counter is the counter's level, so the
+#                  day view opened at whatever the units had accumulated before
+#                  the day began and rose by a rounding error across it.  The
+#                  series now carries ``plot: "growth"``, which starts it at zero
+#                  and adds each bucket's own contribution, so 「日」 ends on
+#                  当日系统发电量之和.  Rev. 35's switch legend skipped this card
+#                  because it matched series through ``entity`` while this one
+#                  names its ids in ``entities``; it is now recognised and gets
+#                  ``legend_mode: "toggle"`` too, so its entry is lit while shown
+#                  and dimmed when switched off like every other one.  See
+#                  :func:`_migrate_energy_growth` and
+#                  :mod:`hoymiles-g2-history-chart`
+#   39             revision 38 was stamped onto a dashboard it never migrated.
+#                  When no migration matches, ``_async_upgrade_layout`` used to
+#                  record the revision anyway, and a dashboard whose member list
+#                  still looked empty at that moment was stamped for good:
+#                  ``g2_msa_4161a020a04a`` sits at revision 38 with a 发电量 card
+#                  that has no ``aggregate``, no ``plot`` and no ``legend_mode``,
+#                  and a 功率 card with a single member per series.  That branch
+#                  no longer writes the marker, and this revision exists so the
+#                  dashboards already stamped are visited once more.  Rev. 38's
+#                  growth rebase also accepts a **single** plant counter again -
+#                  ``plant_pv_energy_total`` is an aggregate even though it names
+#                  one id - which is exactly the shape such a dashboard still
+#                  has.  See :func:`_async_upgrade_layout` and
+#                  :func:`_migrate_energy_growth`
 _LAYOUT_KEY = "g2_layout"
-_LAYOUT_VERSION = 31
+_LAYOUT_VERSION = 39
 
 # The view titles an earlier release wrote.  Used together with the absence of
 # ``icon`` / ``max_columns`` as the fingerprint of an untouched old dashboard, so
@@ -366,37 +455,46 @@ _DEVICE_FLOW_MAX_WIDTH = 0
 # ``_ALARM_COLUMNS`` below have relied on it since revision 18 - so the pair is
 # written as two plain siblings of one section instead.
 #
-# 27 + 9 is 36, the width of the section when ``hui-sections-view`` renders it
-# at its *effective* span rather than the configured 4: on a 1440 px window the
-# view fits three columns, so the grid section owns ``12 * 3`` tracks and the
-# pair fills the row exactly at a 3:1 ratio.  A narrower window clamps the
-# schematic to the track count (``grid-column: span min(--column-size,
-# --grid-column-count)``) and drops the tiles onto the next row, which is a
-# sane degradation to "schematic above, tiles below".
+# The two numbers must sum to ``12 * column_span`` = **48**, which is the track
+# count this section actually owns: measured live in the browser,
+# ``grid-template-columns`` on the section's container resolves to 48 tracks of
+# 25.28 px inside a 1590 px row.  Not 36 - an earlier note claimed 36 because it
+# had been measured on a window where the view only fit a ``column_span: 3``
+# layout, and that number was then mistaken for a constant.
 #
-# Revision 31 cuts both numbers to two thirds - 18 + 6, still 3:1, still summing
-# to the row.  The card was simply too tall, and with the drawing being an SVG
-# at ``width: 100%; height: auto`` its height is a pure function of its width
-# (700 x 360 in the compact profile), so the *only* way to shorten it without
-# distorting the schematic - or leaving a small picture floating in a wide card,
-# which a ``max_width`` cap does - is to give the card a narrower cell.  Two
-# thirds of the columns is two thirds of the width is two thirds of the height,
-# i.e. the whole card scales as one piece, and the tiles that share the row
-# shrink with it.
+# Revision 27 wrote 27 + 9 = 36 of those 48 and revision 31 "fixed" it the wrong
+# way by cutting to 18 + 6 = 24.  Both left the right-hand side of the row
+# blank - a quarter and a half respectively - which is exactly the void the user
+# kept pointing at.  Revision 33 writes 36 + 12 = 48: the full row, still the
+# same 3:1 ratio between schematic and tiles.
 #
-# Measured before the change: 830 x 459 px at a 1440 px window and 750 x 418 at
-# 824 px.  After it: 551 x 316 and 561 x 320 - two thirds of the width and, as
-# predicted, two thirds of the height.  The two windows now agree on the card's
-# size, which they did not before: a span of >= the track count clamps to the
-# full row, so 27 columns was two thirds of the row on a wide window and all of
-# it on a narrow one, and the same dashboard drew the schematic at two sizes.
-_SYSTEM_FLOW_COLUMNS = 18
-_SYSTEM_TILES_COLUMNS = 6
-# The drawing cap for that cell.  It used to be 700 px beside two half-width
-# tiles, then 960 px once the tiles dropped to a quarter of the row.  Both were
-# chosen to *not* bind, and 960 still does not - it is only the "unset" sentinel
-# the migrations write, and the narrower cell is what sizes the drawing now.
-_SYSTEM_FLOW_MAX_WIDTH = 960
+# Recorded for the future: shrinking this card is a *width* decision with a
+# height consequence (the SVG is ``width: 100%; height: auto``), so it can never
+# be done by lowering the track count below the row total without leaving a gap.
+# Shortening the drawing itself means changing its viewBox or its aspect - the
+# compact profile - not its cell.
+_SYSTEM_FLOW_COLUMNS = 36
+_SYSTEM_TILES_COLUMNS = 12
+# The drawing cap for that cell, in pixels.
+#
+# It used to be 700 px beside two half-width tiles, then 960 px once the tiles
+# dropped to a quarter of the row, then ``0`` (no cap) in revision 34.
+#
+# Revision 34 solved a real defect - a 960 px cap inside a 1191 px card left
+# 115 px of empty card on each side - but it solved it in the wrong direction:
+# the SVG is ``width: 100%; height: auto`` over a fixed ``700 x 470`` viewBox,
+# so removing the cap did not just widen the frame, it *scaled the picture*.  At
+# 1191 px the drawing ran at 1.7x: the value labels, the ring icons and the
+# connector strokes of a 700 px design were all reproduced at 170 %, which is
+# what made the row look coarse.  The user's rule is the other way round - "only
+# the card may adapt, the icons, text and numbers keep their size and sit in the
+# middle of it".
+#
+# So the cap is back, at exactly the drawing's own width: 700 px is the viewBox
+# at 1:1, the size the schematic was designed and first reviewed at.  The card
+# still fills its 36-of-48 cell, and ``.wrap`` centres the picture inside it, so
+# the extra width reads as padding rather than as a bigger diagram.
+_SYSTEM_FLOW_MAX_WIDTH = 700
 
 # Entity ids are ``sensor.<slug(dev_id)>_<key>``.  Only keys whose display name
 # slugifies back to the key are safe to reference explicitly below - a few
@@ -544,10 +642,140 @@ def _registry_entity_map(hass: HomeAssistant, dev_id: str) -> dict[str, str]:
     return found
 
 
+def _installation_members(hass: HomeAssistant | None, dev_id: str) -> list[str]:
+    """Every grid-tied micro inverter of this installation, ``dev_id`` first.
+
+    The System tab describes the *installation*, and the firmware only ever
+    publishes an installation-wide reading from whichever unit currently holds
+    the master role (protocol §32): ``system_plug_power``, ``system_grid_power``
+    and ``system_load_power`` do not exist on a slave at all - verified against
+    the recorder, five of the six units on the test installation have no
+    statistics row for them.  A history chart bound to one of those entities
+    therefore loses every bucket recorded before the role moved to a different
+    unit, which is exactly the defect :func:`_migrate_plant_series` fixes by
+    listing all the units on the series.
+
+    The grouping is the one :class:`inverter.sensor.HoymilesPlantPowerSensor`
+    documents: the master plus every unit that announced ``role: slave``.  It is
+    recovered here from the **entity registry** rather than from
+    ``hass.data[DOMAIN]``, because this runs while the config entries are still
+    being set up: the second unit to be set up would not see the first yet, and
+    the layout revision it then writes would stop :func:`_migrate_plant_series`
+    from ever running again.  The registry is loaded before any platform sets up
+    and holds a ``<domain>_<serial>_pv_energy_total`` entry for every configured
+    unit, so a member's presence there is independent of the setup order.  A
+    storage unit is excluded - it has no ``role`` and keeps its own battery-side
+    totals.
+
+    ``hass.data[DOMAIN]`` is still consulted as a fallback, for the window in
+    which the registry entries have not been created yet (a fresh install).
+
+    ``dev_id`` is put first so the unit whose dashboard this is stays the
+    primary source of the series, and ``[dev_id]`` is returned when ``hass`` is
+    ``None``, which keeps a caller that cannot see the other units behaving
+    exactly as before.
+    """
+    if hass is None:
+        return [dev_id]
+
+    found: set[str] = set()
+
+    # The registry: authoritative and complete before any platform sets up.
+    try:
+        from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+        registry = er.async_get(hass)
+    except Exception:  # noqa: BLE001 - a layout is never worth breaking setup for
+        registry = None
+
+    if registry is not None:
+        suffix = "_pv_energy_total"
+        prefix = f"{DOMAIN}_"
+        try:
+            entries = list(registry.entities.values())
+        except Exception:  # noqa: BLE001
+            entries = []
+        for entry in entries:
+            unique_id = getattr(entry, "unique_id", "") or ""
+            if not unique_id.startswith(prefix) or not unique_id.endswith(suffix):
+                continue
+            # ``plant_pv_energy_total`` also ends in ``_pv_energy_total``, so
+            # stripping only the suffix would turn this unit's own
+            # ``hoymiles_MSA-<serial>_plant_pv_energy_total`` into the member
+            # ``MSA-<serial>_plant`` - a serial that does not exist, yet still
+            # passes :func:`is_inverter_dev_id` because the PID is read from the
+            # front.  Every member gained a phantom twin, which is how the first
+            # version of this function produced a six-entry list of one real
+            # unit plus five ghosts.  The plant counter is an aggregate, never a
+            # member, so it is excluded outright.
+            if unique_id.endswith(f"_plant{suffix}"):
+                continue
+            other = unique_id[len(prefix) : -len(suffix)]
+            if other and other != dev_id and is_inverter_dev_id(other):
+                found.add(other)
+
+    # Fallback / top-up for a unit whose entities are not registered yet.
+    try:
+        domain_data = hass.data.get(DOMAIN) or {}
+        for entry_data in domain_data.values():
+            if not isinstance(entry_data, dict):
+                continue
+            other = entry_data.get("dev_id")
+            if not isinstance(other, str) or other == dev_id:
+                continue
+            if entry_data.get("coordinator") is None:
+                continue
+            if not is_inverter_dev_id(other):
+                continue
+            found.add(other)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Sorted so a dashboard written twice is byte-identical and the migration
+    # stays idempotent; ``dev_id`` is prepended afterwards.
+    return [dev_id, *sorted(found)]
+
+
+def _installation_entity_ids(hass: HomeAssistant | None) -> set[str]:
+    """Every ``sensor.`` id registered by *any* unit of this integration.
+
+    Used only to repair the member lists a plant series carries: a member names
+    another unit's sensor, so it may not be checked against *this* device's
+    registry map, and must never be tail-matched into this device's id.  What is
+    wanted is simply "is this id one the integration really registered", which
+    this answers for the whole installation at once.
+
+    ``set()`` when the registry cannot be read, which makes the caller a no-op
+    rather than a mis-rewrite.
+    """
+    if hass is None:
+        return set()
+    try:
+        from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+        registry = er.async_get(hass)
+    except Exception:  # noqa: BLE001 - a card is never worth breaking setup for
+        return set()
+    if registry is None:
+        return set()
+
+    try:
+        entries = list(registry.entities.values())
+    except Exception:  # noqa: BLE001
+        return set()
+
+    found: set[str] = set()
+    for entry in entries:
+        entity_id = getattr(entry, "entity_id", "") or ""
+        unique_id = getattr(entry, "unique_id", "") or ""
+        if entity_id.startswith("sensor.") and unique_id.startswith(f"{DOMAIN}_"):
+            found.add(entity_id)
+    return found
+
+
 def _state_exists(hass: HomeAssistant, entity_id: str) -> bool:
     """True when ``entity_id`` currently holds a state.
 
-    Used to tell a *dead* reference - the id an old dashboard was generated with
     and which this device no longer answers to - from a live one that merely
     happens to end in the same word.  A registry lookup alone cannot make that
     distinction, because a renamed sensor is still registered under its new id
@@ -725,6 +953,35 @@ def _heal_entity_ids(
                 if fixed != current:
                     item["entity"] = fixed
                     changed = True
+                # A plant series lists one id per unit (see
+                # :func:`_installation_members`), and each member can carry the
+                # ``_2`` suffix Home Assistant appends to a colliding id just
+                # like the primary one can.  A member left unhealed points at an
+                # entity that holds no statistics, which reads as the very gap
+                # this release closes - so heal them here too.
+                #
+                # Deliberately *not* through ``fix()`` above: that falls back to
+                # a tail match, which is right for a card about this device and
+                # wrong for a member, whose whole point is to name a *different*
+                # unit.  A slave has no ``system_plug_power`` state at all, so it
+                # never reads as usable, and the tail match would rewrite every
+                # member onto this device's own id - collapsing the installation
+                # list back into the single entity this release exists to be rid
+                # of.  A member is therefore only corrected when the registry
+                # holds the id it should be, and is otherwise left as stored.
+                members = item.get("entities")
+                if isinstance(members, list):
+                    live = _installation_entity_ids(hass)
+                    healed: list[Any] = []
+                    for member in members:
+                        base = _strip_suffix(member)
+                        if isinstance(member, str) and base in live:
+                            member = base
+                        if member not in healed:
+                            healed.append(member)
+                    if healed != members:
+                        item["entities"] = healed
+                        changed = True
         entities = card.get("entities")
         if isinstance(entities, list):
             for index, item in enumerate(entities):
@@ -1185,6 +1442,17 @@ async def async_ensure_dashboard(
         # The view set is the user's, but the role gate is not a preference: a
         # follower has no System data to draw.  Applied to whatever is stored.
         store = _dashboard_store(hass, existing)
+        # The revision work, which this branch used to skip entirely.  A
+        # dashboard that Home Assistant restored from ``lovelace_dashboards``
+        # before this process registered its panel lands here, not in the fast
+        # path above, and it therefore never saw a single migration: that is why
+        # ``g2_msa_4161a020a04a`` kept a 发电量 card with no ``aggregate`` and no
+        # ``plot`` on a revision marker that claimed otherwise.  Run before the
+        # role gate, so a legacy rebuild's ``views`` list is the one that gets
+        # gated.
+        await _async_upgrade_layout(
+            hass, store, dev_id, url_path, pv_count, model
+        )
         await _async_sync_role(
             hass, store, dev_id, url_path, role
         )
@@ -1568,12 +1836,24 @@ async def _async_upgrade_layout(
         changed = _migrate_stale_entities(config, hass, dev_id) or changed
         changed = _migrate_plant_energy_total(config, dev_id) or changed
         changed = _migrate_system_tile_stack(config, dev_id) or changed
+        changed = _migrate_toggle_legends(config, dev_id) or changed
+        changed = _migrate_plant_series(config, hass, dev_id) or changed
+        changed = _migrate_energy_growth(config, dev_id) or changed
         if not changed:
-            # Nothing matched, so the dashboard is not one of ours at the
-            # revision being migrated (a hand-built dashboard, or a layout from
-            # a much newer release).  Record the revision so this check does not
-            # run again, but leave the content alone.
-            await store.async_save({**config, _LAYOUT_KEY: _LAYOUT_VERSION})
+            # Nothing matched.  That is *not* a licence to stamp the revision:
+            # the migrations read the entity registry and the other units, and
+            # at this point in setup either may still be incomplete - a
+            # dashboard stamped while the member list looked empty is stamped
+            # for good, because the caller returns here on every later start.
+            # That is exactly how ``g2_msa_4161a020a04a`` ended up at rev. 38
+            # with a 发电量 card that had never been rewritten.  Leaving the
+            # revision alone costs one re-run per start and guarantees the next
+            # pass sees a complete registry.
+            _LOGGER.debug(
+                "Dashboard %s matched no migration; revision left at %s",
+                url_path,
+                config.get(_LAYOUT_KEY),
+            )
             return
         await store.async_save({**config, _LAYOUT_KEY: _LAYOUT_VERSION})
     except Exception:  # noqa: BLE001
@@ -1856,10 +2136,11 @@ def _migrate_device_alarm_columns(
     stacks once it drops its ``max_columns``.
 
     Revision 7 keeps that shape but scales it up to the section's whole internal
-    grid: a section lays out ``12 * column_span`` columns, so on a desktop that
-    fits three dashboard columns it owns 36 of them.  9 + 3 was 3:1 but filled
-    only a third of the row and left the schematic needlessly small, while
-    27 + 9 fills all 36 columns and is still exactly 3:1.
+    grid: a section lays out ``12 * column_span`` columns, so a desktop section
+    owns 48 of them.  9 + 3 was 3:1 but filled only a quarter of the row and
+    left the schematic needlessly small, while 27 + 9 was the same 3:1 over a
+    larger share.  (That pair is kept here as history: it was still short of the
+    row's 48, which revision 33 fixes - see ``_SYSTEM_FLOW_COLUMNS``.)
 
     Revision 18 keeps filling those 36 columns but splits them in half: once the
     alarm list hides itself when the device is quiet, the pair only appears
@@ -2368,13 +2649,18 @@ def _migrate_system_tile_stack(config: dict[str, Any], dev_id: str) -> bool:
     (``system_pv_energy_today`` / ``pv_energy_total``) count, so the row is
     restacked whether or not the earlier migrations have already re-pointed it.
 
-    Revision 31 keeps the pair but re-spans it to two thirds of the row.  Note
-    that the span is rewritten in the sibling branch as well - the same
-    ``_span`` calls run for all three recognised shapes - which is what lets a
-    pure width change reach a dashboard that revision 29 had already restacked.
-    That is why this function compares nothing about the stored
-    ``grid_options``: it always rewrites them from the constants, so bumping
-    ``_LAYOUT_VERSION`` is enough to apply a new width.
+    Revision 31 kept the pair but re-spanned it to two thirds of the row
+    (18 + 6).  Revision 32 reverted that to 27 + 9, and revision 33 widened it
+    again to 36 + 12: the section owns 48 tracks (``12 * column_span``, measured
+    live), so 27 + 9 filled only three quarters of the row and left a blank
+    strip down the right-hand side - the very defect revision 31 was trying to
+    trade away.  36 + 12 is the whole row at the same 3:1 ratio.  Note that the
+    span is rewritten in the sibling branch as well - the same ``_span`` calls
+    run for all three recognised shapes - which is what lets a pure width change
+    reach a dashboard that revision 29 had already restacked.  That is why this
+    function compares nothing about the stored ``grid_options``: it always
+    rewrites them from the constants, so bumping ``_LAYOUT_VERSION`` is enough
+    to apply a new width.
     """
     if not _is_inverter(dev_id):
         return False
@@ -2548,6 +2834,299 @@ def _migrate_system_power_axis(config: dict[str, Any], dev_id: str) -> bool:
             continue
         card["symmetric"] = True
         changed = True
+
+    return changed
+
+
+def _migrate_toggle_legends(config: dict[str, Any], dev_id: str) -> bool:
+    """Turn four charts' legends into on/off switches; rev. 35.
+
+    The chart used to have one legend behaviour: clicking an entry emphasised
+    that curve and dimmed the others.  The four cards that compare a handful of
+    measurements side by side want the other gesture - switch a curve off, keep
+    looking at the rest - so they are marked ``legend_mode: "toggle"`` and the
+    card implements both.
+
+    The four are identified by *content*, not by title or position, because a
+    user is free to rename or move them:
+
+    * ``system_plug_power`` / ``system_grid_power`` / ``system_load_power``
+      together - the System tab's 功率 chart;
+    * ``pv<N>_power`` (or ``pv_total_power``) - the Device tab's 各光伏端口功率;
+    * ``grid_on_voltage`` - 电网电压;
+    * ``system_pv_energy_today`` - 今日发电量.
+
+    Everything else is left alone: above all the opt-in curves, which carry
+    ``_OPTIONAL_KEY`` and are added one at a time by the reader - a legend that
+    could hide a curve they had just asked for would fight the switch that added
+    it.  Cards that already carry the key are skipped, so this is idempotent, and
+    a value the user set by hand is never overwritten.
+    """
+    if not _is_inverter(dev_id):
+        return False
+
+    views = config.get("views")
+    if not isinstance(views, list):
+        return False
+
+    system_power = {
+        _entity(dev_id, "system_plug_power"),
+        _entity(dev_id, "system_grid_power"),
+        _entity(dev_id, "system_load_power"),
+    }
+    voltage = _entity(dev_id, "grid_on_voltage")
+    energy_today = _entity(dev_id, "system_pv_energy_today")
+    # ``sensor.<slug>_pv1_power`` -> ``sensor.<slug>``: the prefix a port series
+    # name is built from, so a body with 1, 2 or 4 strings all match.
+    sensor_prefix = _entity(dev_id, "pv1_power").rsplit("_", 2)[0]
+    port_total = _entity(dev_id, "pv_total_power")
+
+    def _wants_toggle(entities: set[str]) -> bool:
+        if not entities:
+            return False
+        if system_power <= entities:
+            return True
+        if voltage in entities or energy_today in entities:
+            return True
+        # A port chart: every series is a `pv<n>_power`, or the single-input body
+        # that reports the sum instead.
+        if entities == {port_total}:
+            return True
+        return all(
+            name.startswith(f"{sensor_prefix}_pv") and name.endswith("_power")
+            for name in entities
+        )
+
+    changed = False
+    for card in _walk_cards(views):
+        if not isinstance(card, dict) or card.get("type") != HISTORY_CARD:
+            continue
+        if card.get(_OPTIONAL_KEY):
+            continue
+        if card.get("legend_mode"):
+            continue
+        entities = {_strip_suffix(item) for item in _series_entities(card)}
+        if not _wants_toggle(entities):
+            continue
+        card["legend_mode"] = "toggle"
+        changed = True
+
+    return changed
+
+
+def _migrate_energy_growth(config: dict[str, Any], dev_id: str) -> bool:
+    """Draw the 发电量 curve as the day's production, not as the meter; rev. 38.
+
+    The 发电量 card plots a *lifetime* counter (``pv_energy_total``, summed over
+    the installation).  In the month and year views that is invisible, because
+    the card draws one **bar** per day / per month and a bar is the recorder's
+    own per-bucket ``change`` - i.e. the energy produced in that slot.  The day
+    view draws a **curve**, and a curve of a lifetime counter is the counter's
+    level: a unit that had already accumulated 4 558 Wh opened the day's chart
+    at 4 558 Wh and closed it at 4 559 Wh.  The reader was told what the meter
+    reads, not how much the roof made, and the one-day curve was a flat line
+    near the top of an axis it took months to climb.
+
+    The repair is the series option ``plot: "growth"``: the chart starts that
+    series at zero and adds each bucket's own contribution, so the day view
+    ends on 当日系统发电量之和 - the same shape and the same number as
+    今日发电量, whose sensor already zeroes itself at midnight.  Bars ignore the
+    option (a bar is already one bucket's growth), so month and year keep
+    exactly the drawing they had.
+
+    The same pass gives the card ``legend_mode: "toggle"``.  It was the only
+    chart on the System tab whose legend entry never lit up: rev. 35 marked the
+    four *comparison* charts and recognised its members by their ``entity``, but
+    this card's series is an installation-wide one that names its ids in
+    ``entities`` with ``aggregate: "sum"``, so the matcher never saw it and the
+    entry was drawn with no ``on``/``off`` state at all.
+
+    Recognition is by content - a series that names ``plant_pv_energy_total`` or
+    ``pv_energy_total`` of this device, or carries ``aggregate: "sum"`` over
+    those members - never by title or position, so renamed and reordered cards
+    are still found.  Idempotent: a series already carrying the option and a
+    card already carrying the legend mode are left alone.
+    """
+    if not _is_inverter(dev_id):
+        return False
+
+    views = config.get("views")
+    if not isinstance(views, list):
+        return False
+
+    energy_keys = ("plant_pv_energy_total", "pv_energy_total")
+    energy_ids = {_entity(dev_id, key) for key in energy_keys}
+
+    changed = False
+    for card in _walk_cards(views):
+        if not isinstance(card, dict) or card.get("type") != HISTORY_CARD:
+            continue
+        # The opt-in curves are chosen by their own switch one at a time; never
+        # rewrite what that switch produced.
+        if card.get(_OPTIONAL_KEY):
+            continue
+        series = card.get("series")
+        if not isinstance(series, list):
+            continue
+
+        rebased = False
+        for item in series:
+            if not isinstance(item, dict):
+                continue
+            names = [item.get("entity"), *(item.get("entities") or [])]
+            bases = [_strip_suffix(name) for name in names]
+            if not any(base in energy_ids for base in bases if base):
+                continue
+            # The series has to be a *level* aggregate to be rebased, and two
+            # different things qualify:
+            #
+            # * several units' counters added up (``aggregate: "sum"``) - the
+            #   form rev. 36 moved the card to; and
+            # * the plant counter on its own, which is an aggregate too even
+            #   though it names one id: ``plant_pv_energy_total`` is the
+            #   installation's lifetime total, so plotting its level answers the
+            #   same wrong question.  A dashboard that never received rev. 36
+            #   still has exactly this shape, and skipping it left the card with
+            #   no ``plot`` and no ``legend_mode`` at all.
+            #
+            # A *single* ``pv_energy_total`` is not rebased: that is one unit's
+            # own meter, drawn on the Device tab to answer "how has this unit's
+            # counter grown", where the level is the point.
+            plant = _strip_suffix(_entity(dev_id, "plant_pv_energy_total"))
+            summed = (
+                len(bases) > 1
+                or item.get("aggregate") == "sum"
+                or any(base == plant for base in bases if base)
+            )
+            if not summed:
+                continue
+            if item.get("plot") != "growth":
+                item["plot"] = "growth"
+                changed = True
+            rebased = True
+
+        if rebased and not card.get("legend_mode"):
+            card["legend_mode"] = "toggle"
+            changed = True
+
+    return changed
+
+
+def _migrate_plant_series(
+    config: dict[str, Any], hass: HomeAssistant | None, dev_id: str
+) -> bool:
+    """Bind the System tab's series to the whole installation; rev. 36.
+
+    The firmware publishes the installation-wide readings from whichever unit
+    currently holds the master role (protocol §32): ``system_plug_power``,
+    ``system_grid_power`` and ``system_load_power`` do not exist on a slave at
+    all - verified against the recorder, five of the six units on the test
+    installation hold **no** statistics row for them.  A chart bound to a single
+    entity therefore stops dead at the moment the role moves to another unit:
+    the window is still drawn, but everything before the switch has no series to
+    read it from.  That is the defect this migration removes.
+
+    Two different fixes, because the two kinds of series are not the same
+    quantity:
+
+    * **Power measurements** (光伏 / 电网 / 负载) gain ``entities`` - the same
+      key on every unit - while keeping ``entity`` as the primary.  The chart
+      takes the first member that has a reading for a bucket, which is exactly
+      right for a value only one unit publishes at a time.
+    * **发电量** is re-pointed from ``plant_pv_energy_total`` to
+      ``pv_energy_total`` *of every member*, with ``aggregate: "sum"``.  It has
+      to be this way round: ``plant_pv_energy_total`` is the installation's
+      total only on the master, and holds that unit's *own* figure on a slave,
+      so a curve stitched from it would collapse to the new master's share the
+      moment the role moved.  ``pv_energy_total`` is a per-unit lifetime counter
+      that never resets and does not depend on the role, so the sum of the
+      members is continuous across the switch *and* is the installation's total
+      (measured: 33 069 Wh summed against 33 015 Wh reported by the plant
+      entity).
+
+    Recognition is by *content*, never by title or position: a series naming one
+    of those three power entities is part of the System power chart, and a
+    series naming ``plant_pv_energy_total`` (or, from an even earlier release,
+    ``pv_energy_total``) is the 发电量 chart.  The Device tab's per-unit curves
+    name ``pv<N>_power`` / ``system_pv_energy_today`` and are left alone - that
+    tab is about this unit, and a switchover does not make it wrong.
+
+    Idempotent: a series that already carries ``entities`` is skipped, so a
+    second run returns ``False``, and a dashboard whose members have since been
+    re-paired still gets the list refreshed when a member is added.
+    """
+    if not _is_inverter(dev_id):
+        return False
+
+    views = config.get("views")
+    if not isinstance(views, list):
+        return False
+
+    members = _installation_members(hass, dev_id)
+    if len(members) < 2:
+        # A single unit has nothing to stitch: the stored form already works and
+        # rewriting it would only churn the file.
+        return False
+
+    power_keys = ("system_plug_power", "system_grid_power", "system_load_power")
+    energy_keys = ("plant_pv_energy_total", "pv_energy_total")
+
+    def _powers(key: str) -> list[str]:
+        out: list[str] = []
+        for member in members:
+            found = (
+                _resolve_entity(hass, member, key)
+                if hass is not None
+                else _entity(member, key)
+            )
+            if found and found not in out:
+                out.append(found)
+        return out
+
+    changed = False
+    for card in _walk_cards(views):
+        if not isinstance(card, dict) or card.get("type") != HISTORY_CARD:
+            continue
+        if card.get(_OPTIONAL_KEY):
+            continue
+        series = card.get("series")
+        if not isinstance(series, list):
+            continue
+
+        for item in series:
+            if not isinstance(item, dict):
+                continue
+            base = _strip_suffix(item.get("entity"))
+            key = ""
+            for candidate in power_keys:
+                if base == _entity(dev_id, candidate):
+                    key = candidate
+                    break
+            if key:
+                wanted = _powers(key)
+                if len(wanted) > 1 and item.get("entities") != wanted:
+                    item["entities"] = wanted
+                    changed = True
+                continue
+
+            # 发电量: swap the plant counter for the members' own counters, and
+            # ask the chart to add them up.
+            if not any(
+                base == _entity(dev_id, candidate) for candidate in energy_keys
+            ):
+                continue
+            wanted = _powers("pv_energy_total")
+            if len(wanted) < 2:
+                continue
+            if item.get("entities") == wanted and item.get("aggregate") == "sum":
+                continue
+            # The first member becomes the primary ``entity`` so a card that a
+            # newer reader downgrades to the single-entity form still points at
+            # a real sensor.
+            item["entity"] = wanted[0]
+            item["entities"] = wanted
+            item["aggregate"] = "sum"
+            changed = True
 
     return changed
 
@@ -3294,6 +3873,7 @@ def _history(
     scale: float | None = None,
     min_value: float | None = None,
     max_value: float | None = None,
+    legend_mode: str | None = None,
 ) -> dict[str, Any]:
     """A ``hoymiles-g2-history-chart`` card spanning the full section width.
 
@@ -3317,6 +3897,15 @@ def _history(
     ``range`` is the period the card opens on.  Every power chart wants a day -
     that is the window a curve is read in - while the energy card opens on a
     month, where one bar per day is the question being asked.
+
+    ``legend_mode="toggle"`` turns the legend entries into independent on/off
+    switches for their curves instead of one-at-a-time highlights.  Every entry
+    starts lit, several can be switched off together, and a curve that is off is
+    removed from the plot and from the tooltip rather than dimmed.  It is passed
+    only to the four cards the user asked for it on - the System power chart and
+    the Device tab's port power / grid voltage / energy-today charts - because
+    the opt-in curves under 「更多数据」 are added by their own switch and must
+    keep the highlight behaviour.
     """
     card: dict[str, Any] = {
         "type": "custom:hoymiles-g2-history-chart",
@@ -3352,6 +3941,10 @@ def _history(
         card["min"] = min_value
     if max_value is not None:
         card["max"] = max_value
+    # The opt-in cards never reach this keyword: their config is written by
+    # ``_optional_chart_card`` / `async_set_optional_charts`, not here.
+    if legend_mode is not None:
+        card["legend_mode"] = legend_mode
     return _full_width(card)
 
 
@@ -3724,6 +4317,24 @@ def _build_inverter_views(
         """
         return _resolve_entity(hass, dev_id, key) if hass is not None else _entity(dev_id, key)
 
+    # Every micro inverter of this installation, this unit first.  The
+    # installation-wide readings are only ever published by whichever unit holds
+    # the master role, so a System-tab series bound to a single entity stops at
+    # the moment that role moves to another unit.  Listing every member on the
+    # series lets the chart stitch the curve back together - see
+    # :func:`_installation_members` and ``_seriesIds()`` in
+    # :mod:`hoymiles-g2-history-chart`.
+    members = _installation_members(hass, dev_id)
+
+    def _plant(key: str) -> list[str]:
+        """``key``'s entity id on every unit of the installation."""
+        out: list[str] = []
+        for member in members:
+            found = _resolve_entity(hass, member, key) if hass is not None else _entity(member, key)
+            if found and found not in out:
+                out.append(found)
+        return out
+
     # The PV curve reads `system_plug_power` (`sys_plug_p`) rather than
     # `system_pv_power` (`sys_pv_p`).  The two are different measurements and
     # only one of them answers "how much did my roof make": `sys_pv_p` is the
@@ -3737,16 +4348,19 @@ def _build_inverter_views(
     # curve cannot disagree.
     pv_series = {
         "entity": _id("system_plug_power"),
+        "entities": _plant("system_plug_power"),
         "name": _t("PV Power", "光伏功率"),
         "color": "#22c55e",
     }
     grid_series = {
         "entity": _id("system_grid_power"),
+        "entities": _plant("system_grid_power"),
         "name": _t("Grid Output [+]/Input [-]", "电网 输出[+]/输入[-]"),
         "color": "#22d3ee",
     }
     load_series = {
         "entity": _id("system_load_power"),
+        "entities": _plant("system_load_power"),
         "name": _t("Load", "负载"),
         "color": "#f5a623",
     }
@@ -3865,6 +4479,7 @@ def _build_inverter_views(
                         # is legible: 光伏 above it, 负载 and grid import below.
                         symmetric=True,
                         stack=False,
+                        legend_mode="toggle",
                     )
                 ]
             ),
@@ -3874,16 +4489,42 @@ def _build_inverter_views(
                     # month of a year, a smooth curve for a single day.  The
                     # three tiles above it (month / year / lifetime) are derived
                     # from the same lifetime statistic, so no extra sensor is
-                    # needed for "this month" and "this year" - and that is why
-                    # this curve reads the *plant* total: three tiles summed
-                    # from one unit's counter while the fourth card of the same
-                    # row shows the installation's would be two answers to one
-                    # question.  The Device tab keeps the per-unit curve.
+                    # needed for "this month" and "this year".
+                    #
+                    # It reads ``pv_energy_total`` on **every** unit rather than
+                    # the plant entity, and sums them.  ``pv_energy_total`` is a
+                    # per-unit lifetime counter that never resets and never
+                    # depends on who the master is, so summing it gives the
+                    # installation's total *and* survives a master/slave
+                    # switchover.  The plant entity cannot do either on its own:
+                    # on a slave ``plant_pv_energy_total`` is that unit's own
+                    # figure rather than the installation's, so a curve stitched
+                    # from it would collapse to the new master's share at the
+                    # moment the role moved.  Summed over the members the curve
+                    # is continuous across the switch - and exact, since the
+                    # members' sum is what the plant entity reports when it is
+                    # trustworthy (measured: 33 069 Wh summed, 33 015 Wh
+                    # reported).
+                    #
+                    # The Device tab keeps the per-unit curve.
                     _history(
                         _t("PV Energy", "发电量"),
                         [
                             {
-                                "entity": _id("plant_pv_energy_total"),
+                                "entity": _id("pv_energy_total"),
+                                "entities": _plant("pv_energy_total"),
+                                "aggregate": "sum",
+                                # This is a lifetime counter, so a single-day
+                                # curve of it would only say "the meter reads
+                                # 33.4 kWh" - a flat line near the top of an
+                                # axis it has been climbing for months.  With
+                                # `plot: "growth"` the chart draws the energy it
+                                # gained *inside* the window instead: the curve
+                                # starts at 0 and ends on the day's production,
+                                # which is what 「日发电量曲线」 is asking for.  A
+                                # bar is already one bucket's own `change`, so
+                                # the month and year views are untouched.
+                                "plot": "growth",
                                 "name": _t("Generation", "发电量"),
                                 "color": "#22c55e",
                             }
@@ -3900,6 +4541,10 @@ def _build_inverter_views(
                         mode="auto",
                         show_totals=True,
                         scale=0.001,
+                        # Same switch legend as the cards beside it, so 发电量 is
+                        # lit while shown and dimmed when switched off instead
+                        # of being the one entry on the page that never reacts.
+                        legend_mode="toggle",
                     )
                 ]
             ),
@@ -3945,6 +4590,7 @@ def _build_inverter_views(
                         sync_group=device_group,
                         symmetric=False,
                         stack=False,
+                        legend_mode="toggle",
                     )
                 ]
             ),
@@ -3969,6 +4615,7 @@ def _build_inverter_views(
                         height=240,
                         sync_group=device_group,
                         symmetric=False,
+                        legend_mode="toggle",
                     ),
                     _history(
                         _t("Energy Today", "今日发电量"),
@@ -3983,6 +4630,7 @@ def _build_inverter_views(
                         height=240,
                         sync_group=device_group,
                         symmetric=False,
+                        legend_mode="toggle",
                     ),
                 ]
             ),
