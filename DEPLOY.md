@@ -29,7 +29,7 @@
 ├── DEPLOY.md                         # 本文件
 ├── hacs.json                         # HACS 必需：清单
 ├── docs/
-│   ├── CARDS.md                      # 八张卡片参数总表
+│   ├── CARDS.md                      # 十张卡片参数总表
 │   ├── CARDS.zh-Hans.md              #   中文版
 │   ├── ARCHITECTURE.md               # MQTT 话题 / discovery 补丁 / 实体模型
 │   └── ARCHITECTURE.zh-Hans.md       #   中文版
@@ -45,7 +45,7 @@
         │   ├── icon.png              # HACS 品牌校验必需；本地图标可免去上游 PR
         │   └── logo.png              # 横向锁定版：圆标 + 字标
         ├── manifest.json             # 必需，含 version（HACS 硬性要求）
-        ├── www/                      # 八张 Lovelace 卡片
+        ├── www/                      # 十张 Lovelace 卡片
         │   ├── hoymiles-power-flow.js
         │   ├── hoymiles-battery.js
         │   ├── hoymiles-pack-list.js

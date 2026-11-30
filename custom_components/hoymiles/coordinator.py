@@ -186,6 +186,13 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # the state topic of the firmware's (otherwise optimistic) select.
         self._ems_mode_state: str | None = None
         self._ems_mode_command_time = 0.0
+        # When the last **authoritative** mode report (`event/state`) arrived.
+        # ``system/state`` is a five minute snapshot and can be built before a
+        # mode command was applied, yet reach us minutes later - measured, it
+        # made the picker snap back to `general` a while after a switch to
+        # `tou_plan`.  Zero means "no event report yet", which keeps the lagging
+        # snapshot in charge for a firmware that does not send the event.
+        self._ems_mode_event_at = 0.0
         # What the System view of the generated dashboard should look like for
         # this unit: ``True`` to keep it, ``False`` when it is a slave.  ``None``
         # until the device reports `role` (§32) - unknown keeps the page.
@@ -243,6 +250,108 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._sankey_cached_at: datetime | None = None
         # ``{YYYY-MM-DD: {"payload", "saved_at", "flags"}}``, local dates.
         self._sankey_days: dict[str, dict[str, Any]] = {}
+        # ``{YYYY-MM-DD: {area: {field: number}}}`` - the value each
+        # "today" counter had when Home Assistant first saw it that day, so the
+        # entities can report a difference instead of a raw cumulative.
+        #
+        # The device means these numbers to be daily totals and clears them at
+        # 00:00, which makes "the number itself" the natural answer - and is why
+        # this was never needed before.  A unit that came back from a bench test
+        # with 82 kWh already in its PV / third-party counters shows why the
+        # raw value cannot be trusted: the same document reported 82.6 kWh of
+        # export while the unit's own grid meter had counted 19 Wh for the day.
+        # Keeping a zero point turns a counter that was never cleared into the
+        # difference since it was first seen, which is the same thing on a unit
+        # that does clear it (its first reading of the day is ~0).
+        self._day_zero: dict[str, dict[str, dict[str, float]]] = {}
+        self._day_zero_dirty = False
+
+    # ------------------------------------------------------------------
+    # cumulative "today" counters
+    # ------------------------------------------------------------------
+    def _today_zero_point(self) -> dict[str, dict[str, float]]:
+        """Today's zero point, created on first use and pruned with the archive."""
+        day = dt_util.now().date().isoformat()
+        basis = self._day_zero.get(day)
+        if isinstance(basis, dict):
+            return basis
+        basis = {}
+        self._day_zero[day] = basis
+        for expired in sorted(self._day_zero)[:-SANKEY_HISTORY_DAYS]:
+            self._day_zero.pop(expired, None)
+        self._day_zero_dirty = True
+        return basis
+
+    def _net_counter(self, area: str, field: str, value: Any) -> int | None:
+        """``value`` as a difference from today's zero point.
+
+        A counter that goes **backwards** was cleared by the device (a reboot, or
+        a firmware that does clear it at midnight while this run already recorded
+        a zero point): the reading itself is then the new baseline and the
+        answer is 0, so the next report is a correct difference again instead of
+        a negative one clamped to zero for the rest of the day.
+        """
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        amount = float(value)
+        today = self._today_zero_point()
+        area_basis = today.get(area)
+        if not isinstance(area_basis, dict):
+            area_basis = {}
+            today[area] = area_basis
+        base = area_basis.get(field)
+        if not isinstance(base, (int, float)) or amount < base:
+            area_basis[field] = amount
+            self._day_zero_dirty = True
+            base = amount
+        return int(max(0.0, amount - float(base)))
+
+    def _schedule_day_zero_save(self) -> None:
+        """Persist the zero point, at most once per message."""
+        if not self._day_zero_dirty:
+            return
+        self._day_zero_dirty = False
+        self.hass.async_create_task(self._async_write_sankey_store())
+
+    def _net_sankey(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Subtract today's zero point from one ``sankey/state`` document."""
+        out: dict[str, Any] = {}
+        for group, values in payload.items():
+            if not isinstance(values, dict):
+                out[group] = values
+                continue
+            out[group] = {
+                field: (
+                    value
+                    if (net := self._net_counter(group, field, value)) is None
+                    else net
+                )
+                for field, value in values.items()
+            }
+        self._schedule_day_zero_save()
+        return out
+
+    def _net_system(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Same for the day counters in ``system/state``.
+
+        Only ``pv_e`` / ``pv2_e`` are touched: they are the two the dashboard
+        reads as "PV today", they are cumulative, and - on a unit whose counters
+        were never cleared - they carry the same wrong number as the sankey.
+        Everything else on that topic is a live reading, not a total.
+        """
+        out = dict(payload)
+        changed = False
+        for field in ("pv_e", "pv2_e"):
+            if field not in payload:
+                continue
+            net = self._net_counter("system", field, payload[field])
+            if net is None:
+                continue
+            out[field] = net
+            changed = True
+        if changed:
+            self._schedule_day_zero_save()
+        return out
 
     # ------------------------------------------------------------------
     # availability
@@ -350,16 +459,16 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @property
     def ems_modes(self) -> tuple[str, ...]:
-        """The EMS modes this role may select (§7/§8 with the slave subset)."""
+        """The EMS modes this role may select (V0.6.7 §7/§8)."""
         return ems_modes_for_role(self._role)
 
     def require_ems_mode(self, mode: str) -> None:
-        """Raise when this role may not run ``mode``.
+        """Raise when this role is not offered ``mode``.
 
-        A **slave** may only run `general` (its own regulation) or `fine_ctrl`
-        (§13/§14 are 角色: 不限).  The other three write system level setpoints
-        that belong to the master, so they are refused here rather than silently
-        ignored by a device that will never act on them.
+        `mqtt_ctrl` (§9/§10), `tou_plan` (§15-§20) and `meter_ctrl` (§11/§12) are
+        主机和单机, so a **slave** cannot run them - their setpoint topics are not
+        even published there.  `fine_ctrl` (§13/§14) is a **single-unit** feature
+        by product definition, so a master is not offered it either.
         """
         if mode in self.ems_modes:
             return
@@ -380,10 +489,14 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         is the only way to keep a user from operating a topic the document does
         not define for that role.
         """
+        # V0.6.7 has no 仅主机 topic left (§29/§30 became 主机和单机), so nothing
+        # is gated on `master_availability`.  It is still published - always
+        # "online" - so an "offline" retained by an earlier build cannot keep a
+        # firmware entity switched off for ever.
         wanted = {
             self.role_availability_topic: self.allows(ROLE_MASTER_SINGLE),
             self.phase_availability_topic: self.allows(ROLE_MULTIPHASE_MASTER),
-            self.master_availability_topic: self.allows(ROLE_MASTER_ONLY),
+            self.master_availability_topic: True,
         }
         for topic, allowed in wanted.items():
             if not force and self._published_role_availability.get(topic) == allowed:
@@ -672,17 +785,11 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if mode not in EMS_MODES:
             return
 
-        # A slave may not run the system level modes.  Somebody publishing
-        # straight to the broker can still try, so such a command is not echoed
-        # onto the select's state topic - the picker must not show a mode the
-        # unit will not enter.
-        if mode not in self.ems_modes:
-            _LOGGER.warning(
-                "Ignoring EMS mode %r on %s: not available for role %r",
-                mode, self.dev_id, self._role,
-            )
-            return
-
+        # V0.6.7 §7/§8 are 角色: 不限, so the picker offers every mode to every
+        # unit and a command has to be echoed back whatever the role is.  The
+        # role still decides which *blocks* the cards draw (§9-§12, §15-§20 are
+        # 主机和单机); refusing the echo here would leave the picker showing a
+        # pending mode for two and a half minutes on a slave.
         self.hass.async_create_task(self._async_stop_repeat_if_needed(mode))
 
         self._ems_mode_command_time = time.monotonic()
@@ -742,23 +849,47 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.async_set_updated_data(dict(self.data))
 
     async def _async_sync_ems_mode_state(self, mode: str, authoritative: bool = False) -> None:
-        """Follow the mode the device actually reports in system/state.
+        """Follow the mode the device actually reports.
 
-        ``authoritative`` marks the state event (the firmware pushes it when the
-        mode really changes) and is kept for the call sites; both kinds of report
-        are treated the same now, because either one can have been queued before
-        a command we just sent was applied - see the guard below.
+        Two sources carry it and they are not equal:
+
+        * ``event/state`` - §32, pushed the moment something changes.  This is
+          the truth, and it is what ``authoritative`` marks.
+        * ``system/state`` - §45, a snapshot every five minutes.  It can have
+          been built *before* a mode command was applied and still reach us
+          minutes later, so it may only ever **confirm** the mode.  Measured on
+          MSA-280519991122: after switching to ``tou_plan`` the picker snapped
+          back to ``general`` a while later, because one such snapshot outranked
+          the event that had already said ``tou_plan``.
+
+        A contradicting snapshot is therefore ignored once an event report has
+        been seen.  Nothing is lost: the device pushes the event whenever the
+        mode really changes (including a change made in the vendor app), so a
+        genuine switch still arrives through the authoritative path.
         """
-        _ = authoritative
         if mode not in EMS_MODES:
             return
+        if authoritative:
+            self._ems_mode_event_at = time.monotonic()
+        elif (
+            self._ems_mode_event_at
+            and self._ems_mode_state in EMS_MODES
+            and mode != self._ems_mode_state
+        ):
+            _LOGGER.debug(
+                "Ignoring the lagging system/state mode %s for %s - event/state says %s",
+                mode,
+                self.dev_id,
+                self._ems_mode_state,
+            )
+            return
 
-        # Remember what the unit says it is running. The virtual meter counter is
-        # scoped to `meter_ctrl`, so any other reported mode clears it - and this
-        # is the *device's* word, not the last command we sent.
+        # Remember what the unit says it is running.  The virtual-meter counter
+        # is deliberately **not** cleared here: it counts pushes that really
+        # arrived, and a unit stuck in `general` (firmware ignoring the mode
+        # command) still receives them - wiping the counter on every report made
+        # the strip on the card disappear while the readings kept updating.
         self._ems_mode_reported = mode
-        if mode != EMS_MODE_METER and self.meter_rx.get("count"):
-            self.meter_rx = {"count": 0, "at": None, "source": None, "fields": {}}
 
         if mode == self._ems_mode_state:
             return
@@ -994,6 +1125,21 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             cached = None
         if isinstance(cached, dict):
             self._sankey_days = self._decode_sankey_days(cached)
+            zero = cached.get("zero")
+            if isinstance(zero, dict):
+                self._day_zero = {
+                    str(day): {
+                        str(area): {
+                            str(field): float(value)
+                            for field, value in values.items()
+                            if isinstance(value, (int, float))
+                        }
+                        for area, values in areas.items()
+                        if isinstance(values, dict)
+                    }
+                    for day, areas in zero.items()
+                    if isinstance(areas, dict)
+                }
             flags = cached.get("flags")
             if isinstance(flags, dict):
                 self._last_flags = {
@@ -1130,6 +1276,9 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "payload": payload if isinstance(payload, dict) else {},
                 "saved_at": saved_at,
                 "days": self._sankey_days,
+                # The zero point of every cumulative reading, so a restart in the
+                # middle of the day does not take today's numbers back to zero.
+                "zero": self._day_zero,
                 # Which optional hardware this unit has, as last reported.  The
                 # diagrams read it back through `_event_flag` while the device is
                 # silent, so an offline unit keeps the nodes it really has.
@@ -1499,8 +1648,11 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         object-taking ``set`` topic.  A partial object keeps the field that was
         not sent, so the enable switch never rewrites the limit, and turning the
         limit down never re-enables export.
+
+        §29/§30 are 角色: 主机和单机 in V0.6.7 (V0.6.6 had 仅主机), so a
+        stand-alone unit writes it too.
         """
-        self.require_role(ROLE_MASTER_ONLY, "馈网限值")
+        self.require_role(ROLE_MASTER_SINGLE, "馈网限值")
         payload: dict[str, Any] = {}
         if enable is not None:
             payload["enable"] = bool(enable)
@@ -1538,17 +1690,18 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         write through Home Assistant, ``"mqtt"`` for a controller publishing
         straight to the broker.
 
-        Writes are only counted while the **device reports** ``meter_ctrl``: in
-        any other mode a virtual meter reading has no meaning, so the card must
-        not claim "N pushes received" for a unit that is merely sitting there.
+        Writes are counted regardless of what mode the **device** says it is
+        in.  The gate used to require a reported ``meter_ctrl``, which silently
+        hid the counter on a unit whose firmware ignores the mode command (it
+        keeps reporting ``general``) - the meter readings still arrived and were
+        still stored, so the card showed the numbers but no evidence that they
+        had been pushed.  A push that arrives is a fact worth showing.
 
         A **slave** has no §11/§12 topic at all (§7-§12 are 主机和单机), so a
         stray push is not counted either - the entity, the HTTP endpoint and the
         repeat job are all gated, this is the last line of defence.
         """
         if not self.allows(ROLE_MASTER_SINGLE):
-            return
-        if self._ems_mode_reported != EMS_MODE_METER:
             return
         count = int(self.meter_rx.get("count") or 0) + 1
         self.meter_rx = {
@@ -1687,6 +1840,15 @@ decisive.
             if key in (SRC_EVENT, SRC_SYSTEM):
                 self._note_role(payload, key)
 
+            # Two topics carry cumulative "today" counters; both are published
+            # as differences from today's zero point so a counter the device
+            # never cleared cannot fill the dashboard with a bench-test number
+            # (see ``_today_zero_point``).
+            if key == SRC_SANKEY:
+                payload = self._net_sankey(payload)
+            elif key == SRC_SYSTEM:
+                payload = self._net_system(payload)
+
             data = dict(self.data)
             data[key] = payload
             self.async_set_updated_data(data)
@@ -1709,8 +1871,7 @@ decisive.
 
             if key == SRC_EVENT:
                 # The state event is authoritative and current - §32 says it is
-                # pushed the moment a state changes.  Unlike ``system/state`` it
-                # does not lag behind a command, so no echo guard is applied.
+                # pushed the moment a state changes.
                 #
                 # The capability flags are the one thing worth keeping when the
                 # device goes quiet: they describe the hardware, not a reading,
@@ -1725,7 +1886,25 @@ decisive.
                     self.hass.async_create_task(self._async_write_sankey_store())
                 mode = payload.get("ems_mode")
                 if isinstance(mode, str) and mode in EMS_MODES:
-                    self.hass.async_create_task(self._async_sync_ems_mode_state(mode, True))
+                    # ``retain`` is the one thing that separates a live report
+                    # from a leftover: the retained copy of ``event/state`` is
+                    # the snapshot the unit left on the broker at its last boot,
+                    # and a **mode command does not refresh it**.  Measured on
+                    # MSA-280519991122 (2026-11-30): it had been running
+                    # ``tou_plan`` for minutes, while the retained payload still
+                    # said ``general`` - feeding that back into the select is
+                    # exactly why the picker snapped back after every switch.
+                    # Only a live push may move the mode.
+                    if getattr(msg, "retain", False):
+                        _LOGGER.debug(
+                            "Ignoring the retained event/state mode %s for %s",
+                            mode,
+                            self.dev_id,
+                        )
+                    else:
+                        self.hass.async_create_task(
+                            self._async_sync_ems_mode_state(mode, True)
+                        )
 
                 # §32 `role` decides whether the generated dashboard keeps its
                 # System view: a **slave** has no system-level readings of its

@@ -1,6 +1,6 @@
 # Card reference
 
-Complete option list for the eight Lovelace cards bundled with the
+Complete option list for the ten Lovelace cards bundled with the
 `hoymiles` custom integration.
 
 **English** · [简体中文](CARDS.zh-Hans.md)
@@ -9,7 +9,7 @@ Complete option list for the eight Lovelace cards bundled with the
 
 ## How the cards are loaded
 
-The integration registers all eight cards as frontend modules when it starts, so
+The integration registers all ten cards as frontend modules when it starts, so
 there is **no "add resource" step** and no CDN is used. Add a card with
 **Add card → Manual** and paste YAML, or add it directly to a dashboard YAML file.
 
@@ -656,7 +656,12 @@ icon: battery
 
 ## 6. `custom:hoymiles-control`
 
-Every command in section 10–20 of the MQTT protocol guide, as buttons and inputs.
+The Control page: power on/off, EMS mode, the cut-off SOCs, the fan, the power
+limits, heating, target power, the virtual meter and fine control — plus the
+reboot button. The page is assembled from the functions the unit **announces at
+start-up**: a model without a fan has no fan card, and a unit whose profile
+changes gets its cards adjusted on the next start-up. No dead buttons.
+
 Commands are published **straight to the protocol topics** (qos 1, retain false),
 so the card keeps working even if a discovery entity is missing or offers a
 narrower option list than the protocol allows. Current values are read back from
@@ -674,24 +679,27 @@ title: 设备控制
 | `dev_id` | string | — | **Required.** |
 | `title` | string | localized *Control* | Card heading. |
 | `language` | `en` \| `zh` \| `de` | *toolbar switch* | Pin this card to one language, or leave it out to follow the toolbar switch (English until someone picks otherwise). `zh-Hans` / `zh-Hant` / `zh-CN` all select Chinese; `de-AT` / `de-CH` select German. |
-| `show_power_ctrl` | bool | `true` | `false` hides the *Target power* row. |
-| `show_phase` | bool | `true` | `false` hides the *Per-phase limit* row. |
-| `show_log` | bool | `true` | `false` hides the *MQTT log* row (the log itself is off by default). |
-| `show_topics` | bool | `false` | Show the MQTT topic under each row (debugging). |
+| `show_power_ctrl` | bool | `true` | `false` hides the *Target power* control. |
+| `show_phase` | bool | `true` | `false` hides the per-phase limit inside the power-limits card. |
+| `show_topics` | bool | `false` | Show the MQTT topic under each control (debugging). |
 | `subtitle` | bool | `true` | `false` hides the grey line next to the title. |
 
-### Rows and topics
+### Cards on the page
 
-| Row | Protocol topic | Notes |
+| Card | Controls | Protocol topic |
 |---|---|---|
-| Device on/off | `switch/<dev_id>/set` | `ON` / `OFF` |
-| EMS mode | `select/<dev_id>/ems_mode/command` | `general` / `mqtt_ctrl` / `tou_plan`; unsupported options are greyed out |
-| Target power | `number/<dev_id>/power_ctrl/set` | Signed setpoint: **+ discharges, − charges**. Only effective in `mqtt_ctrl` mode; must be sent at least once a minute, otherwise the device falls back to its own control |
-| Max output | `number/<dev_id>/output_power/set` | Output ceiling (W). It caps the output, it does not change the power right now |
-| Per-phase limit | `number/<dev_id>/phase_output_power/set` | Per phase ceiling (A / B / C), sent as `{"phase_a":..,"phase_b":..,"phase_c":..}` |
-| Fetch TOU plan | `sensor/<dev_id>/tou_plan/get` | The reply is published on `tou_plan/status` |
-| Reboot | `button/<dev_id>/reboot/trigger` | Sends `RESTART` after a confirmation |
-| MQTT log | *(subscribes only, sends nothing)* | Off by default; on, it streams what the device reports and what HA sends |
+| Power | device on/off, reboot | `switch/<dev_id>/set`, `button/<dev_id>/reboot/trigger` |
+| Cut-off SOC | charge and discharge stop SOC | `number/<dev_id>/soc_h_limit/set`, `number/<dev_id>/soc_l_limit/set` |
+| Fan | off / auto / manual, and the target levels | `<dev_id>/fan/set` (object, partial allowed) |
+| Power limits | output, input, per-phase, feed-in | `number/<dev_id>/output_power/set`, `input_power/set`, `phase_output_power/set`, `<dev_id>/feed_power/set` |
+| Heating | off / power / temperature, and the target packs | `<dev_id>/heat/set` (object, partial allowed) |
+| EMS mode | the mode picker; hosts the TOU editor while the unit is in `tou_plan` | `select/<dev_id>/ems_mode/command` |
+| Target power | signed setpoint, plus the repeating timer | `number/<dev_id>/power_ctrl/set` |
+| Virtual meter | power and energy setpoints | `number/<dev_id>/meter_ctrl/set` (object) |
+| Fine control | grid power, PV power and the cut-offs | `<dev_id>/fine_ctrl/set` (object) |
+
+The cut-off SOC card keeps charge above discharge by at least 10 %, so the two
+handles stop before they meet.
 
 ### The setpoint timer runs inside Home Assistant
 
@@ -755,46 +763,26 @@ Two things to know:
   released, not left pinned to a setpoint nobody can see.
 
 
-### MQTT log
+### The MQTT log lives in its own card
 
-The last row of *Plan & maintenance* is an **MQTT log**, **off by default**. Turning it
-on subscribes to two wildcards over the Home Assistant websocket (the
-`mqtt/subscribe` command) and interleaves both directions on one timeline:
-
-| Wildcard | Carries |
-|---|---|
-| `homeassistant/+/<dev_id>/#` | what the device publishes (`quick/state` every second, `device/state`, `system/state`, `tou_plan/status`, the discovery configs) plus what HA sends (`set`, `command`, `trigger`, `get`) |
-| `hoymiles/<dev_id>/#` | the integration's own topics (`availability`, the EMS mode echo) |
-
-- Direction is read off the topic: the command side (`/set`, `/command`,
-  `/trigger`, `/get`) is *HA → device*, everything else on those trees is
-  *device → HA*, and the `hoymiles/` family belongs to this end as well.
-- Every row shows the time, a direction badge, the topic with the boilerplate
-  stripped (`sensor/quick/state`; the full topic is the tooltip) and the payload,
-  pretty printed when it is JSON and truncated when it is long.
-- The list keeps the **latest 200 messages** (a `quick/state` a second is about
-  three minutes), counts what it dropped, and scrolls to the newest message
-  unless you have scrolled up to read.
-- While it is off **nothing is subscribed**, so the card costs nothing; leaving
-  the view unsubscribes and coming back resumes it.
-- We could not make this cheaper: `mqtt/subscribe` is **admin-only** in Home
-  Assistant, so a non-admin user sees an explanation instead of a stream.
+The log used to be a switch on this page. It is now `custom:hoymiles-diagnostics`
+(section 10), which can be added to any dashboard and is **off** until you turn it
+on. The Control page stays a page of controls.
 
 ### Behaviour notes
 
 - Range hints such as `-1000 ~ 1000 W` prefer the entity's `min` / `max`
   attributes, falling back to protocol defaults.
 - The layout follows the iOS settings idiom: rounded groups, small grey section
-  headers (**Power & mode / Power settings / Plan & maintenance**), rows of
-  icon + name + right-aligned control, and hairlines that stop short of the card
-  edge. On/off and EMS mode use segmented controls; reboot is red.
+  headers, rows of icon + name + right-aligned control, and hairlines that stop
+  short of the card edge. On/off and EMS mode use segmented controls; reboot is red.
 - **Power on/off is slow** — the firmware has to bring the PCS (and the packs)
   down or up. The card shows the requested state as *pending* for up to 5 s until
   the device reports it, then keeps a tick visible for a moment.
 - MQTT topics are hidden by default because they are engineering detail that
   crowds out the content; enable `show_topics: true` when debugging.
-- The **MQTT log** (see above) is a per-card switch, not a global one: it is off
-  until you turn it on, and `show_log: false` removes the row entirely.
+- The card list follows the device's own announcements, not a fixed template, so
+  it is normal for two units of different models to show different cards.
 
 ---
 
@@ -1126,3 +1114,60 @@ can configure it as follows:
 
 The device-specific **EPS / smart plug / off-grid** ports do not fit the official
 model — that is what this card is for.
+
+---
+
+## 9. `custom:hoymiles-alarms`
+
+The alarms the device has **not** cleared yet, decoded from their numeric codes
+into readable text. The card collapses completely when there is nothing to report,
+so it costs no space on a healthy system.
+
+```yaml
+type: custom:hoymiles-alarms
+dev_id: MSA-280520260806
+language: zh
+```
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `dev_id` | string | — | **Required.** |
+| `title` | string | localized *Active alarms* | Card heading. Accepts an `{en, zh, de}` map. |
+| `language` | `en` \| `zh` \| `de` | *toolbar switch* | Pin this card to one language. |
+| `entity` | entity id | auto | Use this alarm entity instead of looking one up from `dev_id`. |
+| `max` | number | `20` | Show at most this many alarms (the protocol sends at most 20). |
+
+The alarm list comes from the `Active Alarms` sensor: its **state** is the number
+of active alarms and its `alarms` attribute carries the entries, newest first.
+There is deliberately **no acknowledge button** — the protocol has no way to
+acknowledge an alarm, so a button would either lie or do nothing.
+
+---
+
+## 10. `custom:hoymiles-diagnostics`
+
+A live view of the MQTT traffic between the device and Home Assistant: what the
+device publishes and what Home Assistant sends, on one timeline. Useful when a
+value looks wrong or a command seems to be ignored.
+
+```yaml
+type: custom:hoymiles-diagnostics
+dev_id: MSA-280520260806
+```
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `dev_id` | string | — | **Required.** |
+| `title` | string | localized *Diagnostics* | Card heading. Accepts an `{en, zh, de}` map. |
+| `subtitle` | bool | `true` | `false` hides the device id under the title. |
+
+- The log is a **switch, off by default**: nothing is subscribed and nothing is
+  shown until you turn it on, so the card costs nothing while it is idle.
+- It subscribes to `homeassistant/+/<dev_id>/#` (device and discovery traffic) and
+  `hoymiles/<dev_id>/#` (the integration's own topics).
+- Direction is read off the topic: `/set`, `/command`, `/trigger` and `/get` are
+  Home Assistant → device; everything else on those trees is device → Home Assistant.
+- It keeps the latest **200 messages**, shows the payload pretty-printed when it is
+  JSON, and scrolls to the newest message unless you have scrolled up to read.
+- Home Assistant restricts `mqtt/subscribe` to **administrators**, so a non-admin
+  user sees an explanation instead of the stream.
