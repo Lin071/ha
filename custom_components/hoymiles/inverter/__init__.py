@@ -29,10 +29,12 @@ from .const import (
     FRONTEND_IMAGES,
     FRONTEND_URL,
     PLATFORMS,
+    ROLE_MASTER,
 )
 from .coordinator import HoymilesCoordinator
 from .discovery_override import FirmwareDiscoveryPatcher
 from .keepalive import PowerCtrlKeepAlive
+from .mqtt_util import async_announce_ha_online
 from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
@@ -88,6 +90,17 @@ async def async_setup_inverter_entry(
         )
     )
     _maybe_prune()
+
+    # Both subscriptions above are in place, so the device's answer to the
+    # online notice lands on a listener instead of bouncing off an unsubscribed
+    # topic.  See ``mqtt_util.async_announce_ha_online``: without this a unit
+    # that was asleep when Home Assistant's own MQTT start notice went out stays
+    # silent for the rest of the process.
+    #
+    # ``force`` because a setup is exactly the case the debounce must not swallow:
+    # the entry was just reloaded after an options change, and the device has to
+    # hear that Home Assistant is here.
+    await async_announce_ha_online(hass, dev_id, force=True)
 
     # Re-publishes `power_ctrl` so the firmware's ~60 s lease stays in force.
     # It lives here rather than in the card, because a browser timer stops the
@@ -156,12 +169,13 @@ def _async_track_role(
     adds no traffic.  The listener is removed with the config entry, and the last
     applied role is remembered in ``lovelace`` - so this is normally a no-op.
 
-    Only the role transition is acted on.  The notice that used to be published
-    from here (``homeassistant/status = online``, re-sent so a freshly promoted
-    master would rebuild its discovery payloads) has been removed: the device is
-    no longer asked to re-announce itself by anything the integration publishes.
-    A reconnect is recognised from the device's own ``attributes`` topic instead
-    - see ``HoymilesCoordinator._handle_attributes``.
+    A promotion to ``master`` also re-sends the online notice.  The role is what
+    decides which discovery objects the firmware publishes at all (``power_ctrl``,
+    ``output_power`` and the phase objects are master-only), so a unit that has
+    just been promoted has topics it did not have a minute ago - and nothing it
+    publishes on its own tells it to register them.  ``homeassistant/status =
+    online`` is exactly that request, and it is the same notice
+    ``HoymilesCoordinator._handle_attributes`` sends on every reconnect.
 
     The whole body is guarded: a Lovelace internals change must never be able to
     raise inside a coordinator callback, which would be logged against the
@@ -177,6 +191,10 @@ def _async_track_role(
                 return
             last[0] = role
             hass.async_create_task(lovelace.async_sync_role(hass, dev_id, role))
+            if role == ROLE_MASTER:
+                hass.async_create_task(
+                    async_announce_ha_online(hass, dev_id, force=True)
+                )
         except Exception:  # noqa: BLE001 - never break the state update
             _LOGGER.debug("Role listener failed for %s", dev_id, exc_info=True)
 

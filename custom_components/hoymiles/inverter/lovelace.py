@@ -376,8 +376,17 @@ _ROLE_SYSTEM_KEY = "g2_role_system_view"
 #                  ``show_switch: False`` into the stored card so the intent
 #                  survives a restart and a stale registry row cannot undo it.
 #                  See :func:`_migrate_control_cards`.
+#   41             revision 40's switch removal is REVERSED.  The premise was
+#                  wrong: ``power_ctrl`` is a power *limit* the firmware drops
+#                  after ~60 s, while ``switch/<dev>/set`` drives the AC output
+#                  relay - the actual on/off control.  With the row gone there
+#                  was no way to switch a micro inverter off from Home
+#                  Assistant at all.  The card no longer vetoes the row by SKU,
+#                  the generator no longer writes ``show_switch``, and
+#                  :func:`_migrate_control_cards` drops the stale pin from a
+#                  stored card.
 _LAYOUT_KEY = "g2_layout"
-_LAYOUT_VERSION = 40
+_LAYOUT_VERSION = 41
 
 # The view titles an earlier release wrote.  Used together with the absence of
 # ``icon`` / ``max_columns`` as the fingerprint of an untouched old dashboard, so
@@ -1873,7 +1882,7 @@ async def _async_upgrade_layout(
 
 
 def _migrate_control_cards(config: dict[str, Any], dev_id: str) -> bool:
-    """Drop two storage-only rows from a micro inverter's Control card.
+    """Drop the rows a micro inverter's Control card cannot drive.
 
     An earlier release created the ``tou_*`` entities on every model, so the
     Control card of a micro inverter grew a "Get TOU plan" row - a button that
@@ -1888,13 +1897,12 @@ def _migrate_control_cards(config: dict[str, Any], dev_id: str) -> bool:
     byte-for-byte alone.  A dashboard where a row was re-enabled by hand is not
     overridden either - each key is only written where it is still absent.
 
-    The power switch is dropped here for the same reason: a grid-tied micro
-    inverter does declare ``switch_ctrl``, so the card kept rendering a 设备开关
-    row whose only effect was to toggle the AC output relay - a control the
-    firmware already exposes through 功率控制.  ``show_switch: False`` pins that
-    into the stored config, and the card additionally removes the row by SKU
-    (``INVERTER_PIDS``), so neither a registry row left over from an older build
-    nor a hand-edited ``show_switch: True`` can bring it back.
+    The power switch is the *opposite* case and is restored here.  Revision 40
+    pinned ``show_switch: False`` into the stored card on the assumption that
+    功率控制 0 W replaced it, which it does not: ``power_ctrl`` is a power limit
+    the firmware drops after ~60 s, while ``switch/<dev>/set`` drives the AC
+    output relay.  That pin is removed (see ``_LAYOUT_VERSION`` 41), so the card's
+    entity test decides again, exactly as it does on a fresh install.
 
     The ``entities.output_power`` pin an older release wrote is removed here as
     well, for the same reason it is no longer generated: ``number.<dev>`` is
@@ -1926,15 +1934,19 @@ def _migrate_control_cards(config: dict[str, Any], dev_id: str) -> bool:
         if "show_tou" not in card:
             card["show_tou"] = False
             changed = True
-        # The power switch is a micro storage feature.  A micro inverter still
-        # declares `switch_ctrl`, so the card's entity test kept rendering a
-        # 设备开关 row whose only effect was to toggle the AC output relay.  The
-        # card itself now drops the row by SKU; this pins the same decision into
-        # the stored config so the dashboard records it too.  Written only where
-        # absent, like `show_tou`, so the migration stays idempotent and a value
-        # the user typed by hand is left exactly as written.
-        if "show_switch" not in card:
-            card["show_switch"] = False
+        # ``show_switch: False`` was revision 40's decision and is reversed here:
+        # a micro inverter does answer ``switch/<dev>/set``, so removing the row
+        # left the unit with no way to be switched off from Home Assistant -
+        # ``power_ctrl`` is a ~60 s lease on the power *limit*, not the AC output
+        # relay.  The pin is dropped from the stored card so the entity test
+        # decides again, which is what the generator writes for a fresh install.
+        #
+        # A typed ``False`` cannot be told apart from the one this integration
+        # wrote, so both are removed; the card still defaults the row to on and
+        # the user can set ``show_switch: false`` again from the dashboard editor
+        # if they really want it gone.
+        if card.get("show_switch") is False:
+            card.pop("show_switch", None)
             changed = True
 
     return changed
@@ -4689,15 +4701,14 @@ def _build_inverter_views(
                             # entity being absent, so a registry row left over
                             # from an older build cannot bring the button back.
                             "show_tou": False,
-                            # The power switch is a micro storage feature.  The
-                            # firmware does declare `switch_ctrl` on a grid-tied
-                            # unit (see the inventory listed above), so the card's
-                            # entity test would keep rendering a 设备开关 row
-                            # whose only effect is to toggle the AC output relay
-                            # - a control 功率控制 0 W already provides.  Written
-                            # here as well as being removed by SKU inside the
-                            # card, so the intent is visible in the dashboard.
-                            "show_switch": False,
+                            # The power switch is the on/off control of the unit
+                            # and is generated normally: a grid-tied micro
+                            # inverter declares `switch_ctrl` too, and rev. 40 -
+                            # which pinned `show_switch: False` here - left no way
+                            # to power the unit down from Home Assistant.  See
+                            # `_migrate_control_cards`, which removes that stale
+                            # pin from a stored dashboard.
+                            #
                             # No ``entities`` pin here, deliberately. Both
                             # `power_ctrl` and `output_power` are plain `number`
                             # entities and the firmware names them all after the

@@ -958,6 +958,27 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # here rather than from a visible capability change.
             self.async_set_updated_data(dict(self.data))
 
+        if live:
+            # The device has just announced itself and Home Assistant has just
+            # refreshed what it holds for it (the notification above runs the
+            # entity gate synchronously).  Answer with the online notice: the
+            # firmware reads ``online`` on ``homeassistant/status`` as "rebuild
+            # your discovery payloads and re-publish your whole topic set", which
+            # is what makes the round complete - the device sends its burst, the
+            # discovery patcher reports the objects it saw live, and any entity
+            # this connection justifies is added back.
+            #
+            # Only on a live copy.  The retained replay the broker hands us at
+            # subscribe time is not a connection, and answering it would restart
+            # the burst on every Home Assistant start - including for a unit that
+            # is not even talking to us.  Published as a task so the MQTT
+            # callback never blocks on the outbound publish, and deliberately
+            # un-awaited: ``async_announce_ha_online`` swallows its own errors.
+            self.hass.async_create_task(
+                mqtt_util.async_announce_ha_online(self.hass, self.dev_id),
+                f"hoymiles announce HA online for {self.dev_id}",
+            )
+
     async def async_setup(self) -> None:
         """Subscribe to all device topics and start the availability watchdog."""
         for key, template, qos in SUBSCRIPTIONS:

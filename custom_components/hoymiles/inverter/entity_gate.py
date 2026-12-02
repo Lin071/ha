@@ -49,8 +49,18 @@ _LOGGER = logging.getLogger(__name__)
 # but some topics (``system/state``, the TOU acks) are periodic rather than
 # immediate, so the window is deliberately generous - removing an entity because
 # its topic was merely slow would also destroy its long-term statistics, while
-# keeping a wrong one for another minute costs nothing.
-SETTLE_SECONDS: float = 60.0
+# keeping a wrong one for another minute or two costs nothing.
+#
+# 150 s rather than 60 s since the connection became a two-way round: the device
+# announces itself on ``attributes``, Home Assistant refreshes the entities it
+# holds, and only then does the online notice ask the unit to publish its whole
+# topic set (see ``HoymilesCoordinator._handle_attributes``).  The burst that
+# justifies an entity therefore starts a full round trip *after* the session
+# bump this timer is armed from, and a unit on a slow MQTT link can take a while
+# to finish it.  Nothing is gained by removing earlier: the reconcile abandons
+# itself the moment the session moves, and a wrong entity that survives one
+# extra minute is invisible next to statistics that cannot be recovered.
+SETTLE_SECONDS: float = 150.0
 
 # Returns every entity the *current* capability set justifies.  Called again on
 # each capability change, so it must be free of side effects.

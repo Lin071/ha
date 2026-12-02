@@ -89,6 +89,7 @@ from .const import (
     PAYLOAD_AVAILABLE,
     PAYLOAD_NOT_AVAILABLE,
     T_AVAILABILITY,
+    T_ATTRIBUTES,
     T_EMS_MODE_STATE,
     T_SWITCH_SET,
 )
@@ -99,13 +100,31 @@ _LOGGER = logging.getLogger(__name__)
 # retained config is deleted.  Deleting one is irreversible from our side (only
 # the firmware can bring it back, and only by reconnecting), so the burst that
 # carries the device's own topic set gets time to finish first.
-PRUNE_DELAY_SECONDS: float = 20.0
+#
+# 60 s, not 20 s, because the burst is no longer the first thing that happens on
+# a connection: the device announces itself on ``attributes``, Home Assistant
+# refreshes its entities, and the online notice it then publishes asks the unit
+# to re-emit its whole topic set (see ``HoymilesCoordinator._handle_attributes``).
+# The keep-set this delay protects is measured from a full round trip later than
+# it used to be, and a hand-over (the device reconnecting) already restarts the
+# pass, so waiting longer only costs latency on the very first agreement.
+PRUNE_DELAY_SECONDS: float = 60.0
 
 # How long the echo of our own discovery publish is expected to come back.  The
 # broker delivers it within milliseconds, but the publish is fire-and-forget, so
 # the window is generous while still being short enough that a guard left behind
 # by a broker that does not echo can never swallow the device's next publish.
 OWN_PUBLISH_GRACE_SECONDS: float = 10.0
+
+# How many successive live connections an object must be missing from before its
+# retained config is deleted.  ``1`` is unsafe: a connection may publish only
+# part of its object set (measured - the same unit produced 2 objects on one
+# pass and 7 on the next), and the prune runs a fixed delay after the start of
+# the connection, so a slow tail looks identical to a removed object.  Deleting
+# a ``switch`` or ``number`` config costs the user a working entity and its
+# statistics, while keeping a dead one for a minute costs nothing, so the
+# asymmetry says to wait.  ``2`` tolerates one short round.
+PRUNE_CONFIRMATIONS: int = 2
 
 # A ``number`` command template that turns the slider value into the JSON object
 # the firmware parses in ``HmMqttApplyPhaseOutputPowerPayload``.
@@ -295,12 +314,17 @@ class FirmwareDiscoveryPatcher:
         # rather than by path, because the same object may be replayed under a
         # retired node id.
         self._object_topics: dict[str, str] = {}
-        # ``node_id`` -> every object path seen for it.
-        self._node_objects: dict[str, set[str]] = {}
         # Topics the firmware published **live** since this patcher started.
         # A retained replay must never be used to justify deleting or keeping
         # anything on its own.
         self._live_topics: set[str] = set()
+        # Objects that were missing from a live connection, keyed by topic, with
+        # the number of consecutive connections they have been missing from.
+        # One silent connection is not proof of anything: a unit that answers the
+        # online notice with only part of its burst, or whose later publishes are
+        # slow, would otherwise lose a working entity.  Deleting therefore needs
+        # ``PRUNE_CONFIRMATIONS`` successive absences.
+        self._missing: dict[str, int] = {}
         # Topics **we** are about to publish, with the monotonic time after which
         # the guard no longer applies.  MQTT delivers our own retained publish
         # back to our own subscription with ``retain=0`` - identical to a genuine
@@ -360,6 +384,53 @@ class FirmwareDiscoveryPatcher:
             self._unsubs.append(unsub)
             _LOGGER.debug("Watching firmware discovery topics on %s", topic)
 
+        # ``attributes`` is what marks a *new connection*: the firmware
+        # publishes it exactly once per MQTT session, before its discovery
+        # burst.  Watching it here is what makes the evidence from the previous
+        # connection expire - without it, ``_seen_objects`` stays populated
+        # forever and ``_report_object`` refuses to re-report an object it
+        # already saw, so the second reconnect silently grants no capability at
+        # all.  The one capability that has no ``supported_topics`` entry (the
+        # multi phase output limit) then loses its three entities to the entity
+        # gate, destroying their long term statistics.
+        unsub = await mqtt_util.mqtt.async_subscribe(
+            self.hass,
+            mqtt_util.topic(T_ATTRIBUTES, self.dev_id),
+            self._on_attributes_message,
+            1,
+        )
+        self._unsubs.append(unsub)
+
+    @callback
+    def _on_attributes_message(self, msg: Any) -> None:
+        """Forget which objects were already reported, for the new connection.
+
+        Only a live copy counts.  The broker replays the retained
+        ``attributes`` payload to every new subscriber, and that replay
+        describes some earlier connection - resetting on it would throw away
+        the live evidence of the connection currently running.
+
+        **Only** ``_seen_objects`` is cleared, deliberately.  ``_live_topics``
+        is the keep-set the prune compares against, and it must keep everything
+        this process has seen the device publish live: it is cleared at the end
+        of a successful prune, and by nothing else.  Clearing it here looked
+        symmetric but is a trap - the online notice that follows this message
+        makes the device re-emit its whole burst, and the discovery objects this
+        integration has already patched are filtered out of that re-emission by
+        ``_is_own_publish`` (they are echoes of our own retained writes).  The
+        keep-set then shrinks to the handful of unpatched objects and the prune
+        deletes the rest - measured: 7 objects down to 2, with ``switch``,
+        ``ems_mode``, ``power_ctrl`` and ``output_power`` all removed from the
+        broker.
+        """
+        if getattr(msg, "retain", True) is not False:
+            return
+        self._seen_objects.clear()
+        _LOGGER.debug(
+            "New connection announced on %s; object report set reset",
+            msg.topic,
+        )
+
     @callback
     def async_shutdown(self) -> None:
         """Stop watching discovery topics."""
@@ -415,16 +486,30 @@ class FirmwareDiscoveryPatcher:
             # already contains ``/`` - and splitting it back apart silently
             # produced an empty stale list, which is why nothing was ever pruned.
             self._object_topics[f"{node}|{path}"] = msg.topic
-            self._node_objects.setdefault(node, set()).add(path)
 
         # ``retain`` separates the two kinds of delivery: True is the broker
         # playing back what it already had, False is this connection publishing
         # something new.  Only the second may justify an entity.
         live = getattr(msg, "retain", True) is False
+        text = mqtt_util.payload_to_text(msg.payload)
         if live and self._is_own_publish(msg.topic):
             # The echo of a payload this integration wrote.  It says nothing
             # about what the device implements, so it is neither proof of a
-            # capability nor a reason to keep an object alive.
+            # capability nor a reason to *create* an object.
+            #
+            # It is, however, still an object that exists: ``_async_republish``
+            # only ever writes the corrected copy of something the device
+            # published, so the topic must stay in the keep-set or the prune
+            # will delete the very payload we just fixed.  Leaving it out was a
+            # real bug - after a device re-announced itself, the patched
+            # objects (``switch``, ``ems_mode``, ``power_ctrl``,
+            # ``output_power``) all fell out of the keep-set and were removed
+            # from the broker, measured as a 7 -> 2 drop.
+            #
+            # A deletion echo is the opposite case and must not be kept - the
+            # empty payload check below is what tells them apart.
+            if text:
+                self._live_topics.add(msg.topic)
             return
         if live:
             self._live_topics.add(msg.topic)
@@ -432,7 +517,6 @@ class FirmwareDiscoveryPatcher:
         # An empty payload is how a retained config gets deleted - either by us
         # a moment ago or by somebody else.  Nothing left to do, and skipping
         # early also keeps the echo of our own deletion out of the JSON parser.
-        text = mqtt_util.payload_to_text(msg.payload)
         if text is None:
             return
 
@@ -593,13 +677,27 @@ class FirmwareDiscoveryPatcher:
                     # The device published this object on this very connection.
                     continue
                 node, _, path = key.partition("|")
-                if node in retired_nodes or (node == self.dev_id and path in managed):
-                    stale.append(topic)
+                if not (node in retired_nodes or (node == self.dev_id and path in managed)):
+                    continue
+                # A single silent connection is not proof that the object is gone.
+                # See ``PRUNE_CONFIRMATIONS``: the same unit was measured
+                # publishing 2 objects on one connection and 7 on the next, so
+                # deleting on the first miss removed a working ``switch``.
+                misses = self._missing.get(topic, 0) + 1
+                self._missing[topic] = misses
+                if misses < PRUNE_CONFIRMATIONS:
+                    continue
+                stale.append(topic)
 
             removed = 0
             for topic in stale:
                 await self._async_remove(topic)
+                self._missing.pop(topic, None)
                 removed += 1
+
+            # Anything that came back this connection stops counting as missing.
+            for topic in live:
+                self._missing.pop(topic, None)
 
             # The evidence belonged to the connection just handled.  Clearing it
             # means the next connection is judged only on what it publishes, so a
