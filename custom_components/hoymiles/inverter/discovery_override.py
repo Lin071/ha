@@ -313,6 +313,24 @@ class FirmwareDiscoveryPatcher:
         # which no real session can be (it starts at 1).
         self._pruned_session: int = 0
         self._prune_pending: bool = False
+        # The prune task while it is still sleeping out ``PRUNE_DELAY_SECONDS``,
+        # so it can be cancelled instead of outliving the integration.  A task
+        # parked in ``asyncio.sleep`` is what Home Assistant reports as "was
+        # still running after final writes shutdown stage".
+        self._prune_task: asyncio.Task[None] | None = None
+
+    @callback
+    def async_cancel_prune(self) -> None:
+        """Cancel a scheduled prune; safe to call at any time.
+
+        Registered with the config entry's unload hooks and with the
+        ``homeassistant_stop`` event, because the unload hooks do not run when
+        Home Assistant itself is shutting down.
+        """
+        if self._prune_task is not None:
+            self._prune_task.cancel()
+            self._prune_task = None
+        self._prune_pending = False
 
     async def async_setup(self) -> None:
         """Subscribe to the discovery topics of this device.
@@ -525,13 +543,14 @@ class FirmwareDiscoveryPatcher:
         if self._prune_pending or self._pruned_session == session:
             return
         self._prune_pending = True
-        self.hass.async_create_task(
+        self._prune_task = self.hass.async_create_task(
             self._async_prune(source, session),
             f"{DISCOVERY_PREFIX} prune stale configs for {self.dev_id}",
         )
 
     async def _async_prune(self, source: Callable[[], int], session: int) -> None:
         """Wait for the connect burst to settle, then delete what it left out."""
+        handed_over = False
         try:
             await asyncio.sleep(PRUNE_DELAY_SECONDS)
             if source() != session:
@@ -540,6 +559,8 @@ class FirmwareDiscoveryPatcher:
                 # a fresh pass - simply returning would lose it for good, because
                 # the new connection's own scheduling attempt was rejected by
                 # ``_prune_pending`` while this task was still alive.
+                handed_over = True
+                self._prune_task = None
                 self._prune_pending = False
                 self.async_schedule_prune(source)
                 return
@@ -594,10 +615,16 @@ class FirmwareDiscoveryPatcher:
                 len(live),
                 ", ".join(sorted(live)),
             )
+        except asyncio.CancelledError:
+            # Shutdown, reload or a superseding pass cancelled us while sleeping.
+            # Nothing was deleted, and the flags are left to whoever cancelled us.
+            raise
         except Exception:  # noqa: BLE001 - pruning is never worth breaking setup
             _LOGGER.debug("Pruning discovery configs failed", exc_info=True)
         finally:
-            self._prune_pending = False
+            if not handed_over:
+                self._prune_task = None
+                self._prune_pending = False
 
 
 __all__ = [

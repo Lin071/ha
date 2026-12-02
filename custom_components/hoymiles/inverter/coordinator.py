@@ -182,9 +182,6 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # marker the firmware gives us - a retained replay of the same payload is
         # merely the last connection's declaration.
         self._inventory_live: bool = False
-        # When that live ``attributes`` was last seen, to tell a genuine
-        # reconnect apart from the same connection re-announcing itself.
-        self._attributes_live_at: float = 0.0
         # Incremented every time the device announces a NEW connection.  The
         # entity gate hangs its one-shot reconciliation off this, so the registry
         # is reconciled once per CONNECTION and never on a timer.
@@ -474,12 +471,16 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def inventory_known(self) -> bool:
         """True once the firmware's own ``supported_topics`` list has arrived.
 
-        Narrower than :attr:`capabilities_known`, and it is the only gate the
-        destructive cleanup may use.  The inventory is the one *complete* list
-        the firmware publishes - it is replaced wholesale on every connection -
-        so a capability missing from it is a real absence.  A discovery config
-        is not comparable in that way (the firmware never withdraws one), which
-        is why the two are tracked separately.
+        Narrower than :attr:`capabilities_known`.  The inventory is the one
+        *complete* list the firmware publishes - it is replaced wholesale on
+        every connection - so a capability missing from it is a real absence,
+        which is what makes it the right gate for a destructive cleanup.  A
+        discovery config is not comparable in that way (the firmware never
+        withdraws one), which is why the two are tracked separately.
+
+        Nothing consults this yet; the destructive cleanup in
+        ``discovery_override.py`` keeps its own guard.  Kept as the documented
+        accessor for that gate.
         """
         return bool(self._inventory)
 
@@ -515,7 +516,6 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._observed.clear()
         self._declared.clear()
         self._inventory_live = True
-        self._attributes_live_at = time.monotonic()
         _LOGGER.warning(
             "Hoymiles %s announced a new connection (session %d); its entities "
             "will follow what this connection publishes",
@@ -918,42 +918,45 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # worst buy one redundant, idempotent pass.
             self._begin_connection()
 
+        declared: set[str] = set()
         try:
             payload = json.loads(msg.payload)
         except (ValueError, TypeError):
             _LOGGER.debug("Invalid JSON on %s: %s", msg.topic, msg.payload)
-            return
-        if not isinstance(payload, dict):
-            return
+            payload = None
+        if isinstance(payload, dict):
+            supported = payload.get("supported_topics")
+            if isinstance(supported, dict):
+                declared = {str(key) for key in supported}
 
-        supported = payload.get("supported_topics")
-        if not isinstance(supported, dict):
-            return
+        if declared:
+            # Replace, never union: the firmware publishes its COMPLETE topic
+            # list on every connection, so a key missing from this payload is a
+            # feature this build does not have.  Unioning would make the set grow
+            # forever and the page keep advertising options the device already
+            # dropped.
+            self._inventory = declared
+            self._capabilities_ready.set()
+            _LOGGER.info(
+                "Hoymiles %s declares %d topics: %s",
+                self.dev_id,
+                len(self._inventory),
+                ", ".join(sorted(self._inventory)),
+            )
 
-        declared = {str(key) for key in supported}
-        if not declared:
-            return
-
-        previous = self.capabilities
-        # Replace, never union: the firmware publishes its COMPLETE topic list on
-        # every connection, so a key missing from this payload is a feature this
-        # build does not have.  Unioning would make the set grow forever and the
-        # page keep advertising options the device already dropped.
-        self._inventory = declared
-        self._capabilities_ready.set()
-        _LOGGER.info(
-            "Hoymiles %s declares %d topics: %s",
-            self.dev_id,
-            len(self._inventory),
-            ", ".join(sorted(self._inventory)),
-        )
-        # Always notify, even when the set happens to match the previous one.
-        # ``supported_topics`` is NOT the whole picture - the device also
-        # publishes discovery configs and state topics that never appear in it -
-        # so the listeners are what schedule the cleanup, and they have to run
-        # as soon as the inventory is known rather than only on a visible change.
-        del previous
-        self.async_set_updated_data(dict(self.data))
+        if live or declared:
+            # Notify exactly once, whatever the payload looked like.  A live copy
+            # is the reconnect signal and the session has just changed, so the
+            # listeners must run even when the payload that followed was
+            # unusable - the session bump alone is what arms the
+            # once-per-connection reconciliation in ``entity_gate``, and notifying
+            # only on a parseable inventory would leave a malformed announcement
+            # with the gates still armed against the session before it.  And when
+            # the inventory IS known they must run too: ``supported_topics`` is
+            # not the whole picture (the device also publishes discovery configs
+            # and state topics absent from it), so the cleanup is scheduled from
+            # here rather than from a visible capability change.
+            self.async_set_updated_data(dict(self.data))
 
     async def async_setup(self) -> None:
         """Subscribe to all device topics and start the availability watchdog."""

@@ -30,6 +30,7 @@ import logging
 from typing import Callable, Iterable
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import Entity
@@ -102,6 +103,17 @@ def async_add_gated_entities(
     # "never", which is impossible for a real session (it starts at 1) and so
     # guarantees the first pass runs.
     reconciled: list[int] = [0]
+    # The reconcile currently sleeping it out.  It is cancelled when a newer
+    # connection supersedes it and when the entry unloads - a task parked in
+    # ``SETTLE_SECONDS`` of ``asyncio.sleep`` would otherwise outlive the
+    # integration and hold up Home Assistant's shutdown.
+    pending: list[asyncio.Task[None] | None] = [None]
+
+    @callback
+    def _cancel_pending() -> None:
+        if pending[0] is not None:
+            pending[0].cancel()
+            pending[0] = None
 
     @callback
     def _flush() -> None:
@@ -140,7 +152,8 @@ def async_add_gated_entities(
         ):
             return
         reconciled[0] = coordinator.session
-        hass.async_create_task(
+        _cancel_pending()
+        pending[0] = hass.async_create_task(
             _async_reconcile(
                 hass, coordinator, domain, stale, live, coordinator.session
             ),
@@ -149,6 +162,14 @@ def async_add_gated_entities(
 
     _flush()
     entry.async_on_unload(coordinator.async_add_listener(_flush))
+    # Two different lifetimes, and both have to cancel the sleeping reconcile: a
+    # config entry unload (reload, options change) and Home Assistant stopping.
+    # The unload hook does NOT run on shutdown, which is how a task parked in
+    # ``SETTLE_SECONDS`` of ``asyncio.sleep`` ends up delaying the shutdown and
+    # logging "was still running after final writes shutdown stage".
+    entry.async_on_unload(_cancel_pending)
+    if hass is not None:
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, lambda _event: _cancel_pending())
 
 
 async def _async_reconcile(
