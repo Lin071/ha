@@ -290,8 +290,8 @@ ROLE_ALIASES: Final = {"servant": ROLE_SLAVE}
 # The firmware's model names are not a contract, and two products share this
 # protocol: a micro storage unit (MSA-, "HiBattery 4020 X") and a micro inverter
 # (RMI-, "HiFlow").  Gating on a model string would break as soon as a new SKU
-# appears, so the retained ``attributes`` payload is used instead: it declares
-# exactly which topics the firmware implements.
+# appears, so the device's own MQTT publications are used instead: the entity set
+# is exactly the set of topics it publishes.
 #
 #   storage unit : quick, device, system, tou_day_plan, tou_get, tou_week_plan,
 #                  switch_ctrl, ems_mode, power_ctrl, output_power, reboot
@@ -299,26 +299,35 @@ ROLE_ALIASES: Final = {"servant": ROLE_SLAVE}
 #                  power_ctrl, output_power, reboot, factory_reset,
 #                  reset_ble_pin_code
 #
-# A capability is therefore "the firmware publishes this topic", established by
-# either of two witnesses - everything the inverter lacks (battery, packs,
+# The lists above describe what each family is known to publish; they are NOT
+# read at runtime.  A capability is "the device published this topic", established
+# by either of two witnesses - everything the inverter lacks (battery, packs,
 # system level energy, TOU) falls out of that:
 #
-#   declared  the retained ``attributes`` inventory, plus every discovery object
-#             the firmware publishes for itself (``discovery_override.py``)
-#   observed  a state topic that actually delivered a message (see
+#   declared  a discovery object the firmware published **live** for itself
+#             (``discovery_override.py``)
+#   observed  a state topic that actually delivered a live message (see
 #             ``SOURCE_CAPABILITY``)
 #
-# Both are retained on the broker, so an offline device keeps exactly the entity
-# set of its last connection.  No local persistence is needed: the broker is the
-# store.
+# The ``supported_topics`` list inside ``attributes`` is deliberately not a third
+# witness.  It is advisory, and both directions of it were observed to be wrong on
+# real hardware: a build that omits a topic it really sends, and a listed entry
+# the unit never publishes.  ``attributes`` keeps one job - a live copy is the
+# device's "I just connected" marker, which resets the evidence above and
+# triggers the re-declaration that refills it.
+#
+# A retained replay of the last connection's payloads is not evidence either; only
+# a publish that arrives live counts.  An offline device therefore keeps the entity
+# set of its last connection, and no local persistence is needed: the broker is
+# the store.
 CAP_QUICK_STATE: Final = "quick_state"
 CAP_DEVICE_STATE: Final = "device_state"
 CAP_SYSTEM_STATE: Final = "system_state"
 CAP_ALARM_STATE: Final = "alarm_state"
 CAP_EVENT_STATE: Final = "event_state"
 CAP_TOU: Final = "tou_get"
-# Not a ``supported_topics`` entry: the multi phase output limit is only visible
-# as its own discovery object, so ``discovery_override.py`` reports it instead.
+# No state topic of its own: the multi phase output limit is only visible as its
+# discovery object, so ``discovery_override.py`` reports it instead.
 CAP_PHASE_OUTPUT: Final = "phase_output_power"
 
 # Capabilities that only gate *commands*, never entity creation: the firmware
@@ -326,8 +335,9 @@ CAP_PHASE_OUTPUT: Final = "phase_output_power"
 # to be tracked, because publishing to a topic a device never announced looks
 # exactly like a successful call while nothing happens - see ``services.py``.
 #
-# The name is what both carriers use: the ``supported_topics`` key *and* the
-# discovery object name (``button/<dev_id>/reboot`` -> ``reboot``).
+# The name matches the discovery object path
+# (``button/<dev_id>/reboot`` -> ``reboot``), which is the only thing that
+# proves these: none of them has a state topic.
 CAP_SWITCH: Final = "switch_ctrl"
 CAP_EMS_MODE: Final = "ems_mode"
 CAP_POWER_CTRL: Final = "power_ctrl"
@@ -340,12 +350,12 @@ CAP_TOU_WEEK_PLAN: Final = "tou_week_plan"
 
 # The capability a received *state* topic proves.
 #
-# This is the second, independent half of the capability set.  The retained
-# ``attributes`` inventory is what the firmware *says* it implements; a message
-# that actually lands is what it *does*.  Recording both means
+# This is one of the two halves of the capability set, and the only one a state
+# topic can contribute.  A message that actually lands is what the firmware
+# *does*, as opposed to what its ``attributes`` payload says it would.  Recording
+# it means
 #
-#   * a device whose inventory is missing from the broker still grows the
-#     entities for every topic it demonstrably publishes, and
+#   * every topic the device demonstrably publishes grows its entities, and
 #   * a topic it never publishes is never assumed, so nothing extra appears on
 #     the page (the reported problem: a micro inverter that only talks MQTTS
 #     publishes a strictly smaller topic set, yet used to get the storage and
@@ -475,10 +485,10 @@ TOU_WEEK_ACK_STATUS: Final = {
 #   - the code arrives as a **string**, and the same number means different
 #     things on a storage unit and on a micro inverter.
 #
-# Only a micro inverter declares ``alarm_state`` in its ``supported_topics``
-# inventory (verified live on RMI-4161 and RMI-1650), so the inverter appendix
-# below is the one that applies.  A code that is not listed is shown as its raw
-# number rather than being dropped or guessed.
+# Only a micro inverter publishes the ``alarm_state`` topic (verified live on
+# RMI-4161 and RMI-1650), so the inverter appendix below is the one that applies.
+# A code that is not listed is shown as its raw number rather than being dropped
+# or guessed.
 ALARM_MAX: Final = 20
 
 ALARM_CODES: Final = {

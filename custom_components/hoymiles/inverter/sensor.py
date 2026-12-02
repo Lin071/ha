@@ -1055,11 +1055,13 @@ SENSOR_DESCRIPTIONS: tuple[HoymilesSensorDescription, ...] = (
         key="ems_mode_running", name="EMS Mode (Device)", value_fn=_ems_mode_value
     ),
     # ---------------- event/state : role in the installation (protocol §32) ----
-    # Deliberately NOT capability gated: ``event_state`` is not a key of the
-    # retained ``supported_topics`` inventory (verified live on an RMI-4161,
-    # whose inventory lists only quick_state, device_state, alarm_state,
-    # switch_ctrl, output_power, power_ctrl, ems_mode and reboot), so gating on
-    # it would hide the entity on exactly the models that do publish the topic.
+    # Deliberately NOT capability gated: the firmware's ``supported_topics`` claim
+    # does not mention ``event_state`` at all (verified live on an RMI-4161, which
+    # lists only quick_state, device_state, alarm_state, switch_ctrl,
+    # output_power, power_ctrl, ems_mode and reboot), yet the unit publishes the
+    # topic.  Gating on it would hide the entity on exactly the models that do
+    # publish it - a concrete case of the claim being wrong in the "omits a topic
+    # it really sends" direction, and the reason entities follow what is published.
     # The whole snapshot rides along as attributes - that is what the power flow
     # card reads to decide which branches the drawing has.
     HoymilesSensorDescription(
@@ -1115,8 +1117,9 @@ async def async_setup_entry(
     coordinator: HoymilesCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     dev_id: str = hass.data[DOMAIN][entry.entry_id]["dev_id"]
 
-    # Which topics the firmware implements decides which sensors make sense; the
-    # retained inventory usually arrives within milliseconds.
+    # Which topics the device actually publishes decides which sensors make
+    # sense.  Nothing comes from a retained replay, so this usually times out
+    # quickly; the gate then adds entities as the burst arrives.
     await coordinator.async_wait_for_capabilities()
 
     pv_ports = coordinator.pv_count

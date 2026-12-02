@@ -4690,13 +4690,10 @@ def _build_inverter_views(
                             "type": "custom:hoymiles-g2-control",
                             "dev_id": dev_id,
                             "subtitle": False,
-                            # A micro inverter has no time-of-use feature: its
-                            # retained `attributes` inventory carries no
-                            # `tou_get` (verified live - alarm_state,
-                            # device_state, ems_mode, factory_reset,
-                            # output_power, power_ctrl, quick_state, reboot,
-                            # reset_ble_pin_code, switch_ctrl), and the firmware
-                            # never publishes a `tou_*` topic. The row is
+                            # A micro inverter has no time-of-use feature: the
+                            # firmware never publishes a `tou_*` topic and never
+                            # declares a TOU capability, so nothing on the page
+                            # would be backed by a live topic. The row is
                             # switched off explicitly instead of relying on the
                             # entity being absent, so a registry row left over
                             # from an older build cannot bring the button back.
@@ -4884,15 +4881,16 @@ def _build_storage_views(dev_id: str, model: str = "") -> list[dict[str, Any]]:
                             "dev_id": dev_id,
                             "subtitle": False,
                             # Protocol §29 declares the factory-reset command for
-                            # HiFlow / HiFlow Pro only, and a storage unit's
-                            # retained `attributes` inventory carries no
-                            # `factory_reset` entry. The card reaches the same
-                            # conclusion from the product id on its own; this is
-                            # written out so the intent survives a look at the
+                            # HiFlow / HiFlow Pro only, and a storage unit never
+                            # publishes the `factory_reset` discovery object, so
+                            # no entity would exist to drive. The card reaches the
+                            # same conclusion from the product id on its own; this
+                            # is written out so the intent survives a look at the
                             # generated dashboard.
                             "show_factory_reset": False,
-                            # Same reasoning for protocol §31 (BLE PIN reset) -
-                            # a storage unit declares `reset_ble_pin_code` neither.
+                            # Same reasoning for protocol §31 (BLE PIN reset) - a
+                            # storage unit does not publish `reset_ble_pin_code`
+                            # either.
                             "show_ble_pin_reset": False,
                         }
                     ),

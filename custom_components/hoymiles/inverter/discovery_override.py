@@ -253,11 +253,15 @@ def _node_id(topic: str) -> str | None:
 def _capability_objects(dev_id: str) -> tuple[tuple[str, str], ...]:
     """Discovery objects that prove a capability, as ``(path, capability)``.
 
-    Only capabilities from ``supported_topics`` are listed: those are the ones
-    the firmware states in a payload it re-publishes completely on every
-    connection, so a key missing from that list is a real absence.  A discovery
-    object on its own never proves absence - the firmware never withdraws one -
-    which is why deletion is driven by the inventory and not by silence.
+    These are the capabilities with no state topic of their own, so the only way
+    the device can prove them is by publishing the discovery config.  A config
+    that arrived **live** on the current connection is that proof; the ones the
+    broker replayed from an earlier connection are not, which is why
+    ``_report_object`` drops them.
+
+    Absence is handled separately, in ``_async_prune``: the firmware never
+    withdraws a discovery object, so deletion is driven by what the current
+    connection did *not* re-publish, not by any list the firmware claims.
     """
     return (
         (f"switch/{dev_id}", CAP_SWITCH),

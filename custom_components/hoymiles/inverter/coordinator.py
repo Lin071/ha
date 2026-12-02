@@ -77,12 +77,12 @@ SUBSCRIPTIONS: tuple[tuple[str, str, int], ...] = (
     (SRC_TOU_WEEK_ACK, T_TOU_WEEK_ACK, 1),
 )
 
-# How long platform setup waits for the retained payloads that tell it which
-# topics this device actually has.  Both carriers are retained on the broker
-# (``attributes`` and every state topic the firmware publishes itself), so on a
-# healthy connection the answer arrives within a few hundred milliseconds; the
-# timeout only costs time on a broker that lost them, in which case the device
-# simply gets no entities until its first message - see ``capabilities``.
+# How long platform setup waits for this device to publish something live.
+# Nothing is created from the broker's retained replay any more - a replay is the
+# last connection's history, not evidence about this one - so on a healthy link
+# the answer comes from the burst the online notice triggers, a second or so after
+# setup.  A timeout is not an error: it just means the platforms start with fewer
+# entities and the gate adds the rest as the topics arrive.
 CAPABILITIES_TIMEOUT_SECONDS: Final = 3.0
 
 
@@ -112,6 +112,28 @@ def _today_counter_of(payload: dict[str, Any]) -> float | None:
     return total if seen else None
 
 
+def _parse_supported_topics(payload: Any) -> set[str]:
+    """The capability keys a bare ``attributes`` payload claims, for logging.
+
+    ``{"supported_topics": {"<cap>": "<topic>", ...}}`` - only the keys are of
+    interest, and only as a description.  Nothing is gated on the result: see
+    ``HoymilesCoordinator._handle_attributes`` for why this list is advisory.
+    Malformed JSON and unexpected shapes yield an empty set rather than raising,
+    because a device that announces itself with an unparseable payload is still
+    a device that announced itself.
+    """
+    try:
+        payload = json.loads(payload)
+    except (ValueError, TypeError):
+        return set()
+    if not isinstance(payload, dict):
+        return set()
+    supported = payload.get("supported_topics")
+    if not isinstance(supported, dict):
+        return set()
+    return {str(key) for key in supported}
+
+
 class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Push-driven coordinator backed by MQTT subscriptions."""
 
@@ -139,26 +161,23 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # None = no verdict yet.  Staying available until proven silent keeps a
         # Home Assistant restart from blanking out every entity instantly.
         self._available: bool | None = None
-        # Capabilities this device actually has, in three parts, each with a
-        # different lifetime:
+        # Capabilities this device actually has, in two parts, each with a
+        # different lifetime.  Both are evidence from the wire - a topic the unit
+        # really published - and neither derives from what the firmware *claims*
+        # in its ``attributes`` payload:
         #
-        #   _inventory  the ``supported_topics`` list from the retained
-        #               ``attributes`` payload.  Replaced WHOLESALE on every
-        #               message, because the firmware re-publishes its complete
-        #               list each time it connects: if a reconnect advertises
-        #               fewer topics (a device that linked over MQTTS instead of
-        #               plain MQTT does exactly that), the set has to be allowed
-        #               to shrink or the page keeps claiming features it no
-        #               longer has.
-        #   _declared   extras proven outside that list - the multi phase output
-        #               limit and the ``button`` / ``switch`` objects only exist
-        #               as their own discovery config.  Only a config the
-        #               firmware published **live** counts (see
+        #   _declared   a discovery object the firmware published **live** for
+        #               itself.  This is the only witness the command
+        #               capabilities have: ``switch``, ``ems_mode``,
+        #               ``power_ctrl``, ``output_power`` and the three
+        #               maintenance buttons exist as nothing but their own
+        #               config, and the multi phase output limit has no state
+        #               topic either.  Only a config published live counts (see
         #               ``discovery_override.py``): the broker replays retained
         #               configs to every new subscriber, and one of those may be
-        #               days old - published by another build, or over MQTTS by
-        #               a unit that is now on plain MQTT.  Cleared when the
-        #               device goes silent, so it describes this connection.
+        #               days old - written by another build, or over MQTTS by a
+        #               unit that is now on plain MQTT.  Cleared when the device
+        #               goes silent, so it describes this connection.
         #   _observed   every state topic that delivered a live message.  Cleared
         #               when a NEW session starts, so it describes the current
         #               connection rather than the union of all of them.
@@ -166,8 +185,11 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # There is deliberately no "assume everything" default: that fallback is
         # what put a storage unit's TOU and battery entity set on a micro
         # inverter that never publishes those topics.  An empty set now means
-        # "nothing known yet", and the first message fills it in.
-        self._inventory: set[str] = set()
+        # "nothing published yet", and the first topic fills it in.  Equally,
+        # the firmware's own ``supported_topics`` list is NOT a third witness -
+        # it is an advisory claim, and both directions of it were observed to be
+        # wrong: a build that omits a topic it really sends, and a listed entry
+        # the unit never publishes.
         self._declared: set[str] = set()
         self._observed: set[str] = set()
         # True once the device published anything *live* on this MQTT
@@ -176,12 +198,13 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # flag: it is the difference between "the device is talking to us right
         # now" and "the broker still remembers what it said once".
         self._live_seen: bool = False
-        # True once THIS connection published its own ``supported_topics``
-        # payload.  ``attributes`` is published exactly once per MQTT connection,
-        # so a live copy of it is the one unambiguous "the device just connected"
-        # marker the firmware gives us - a retained replay of the same payload is
-        # merely the last connection's declaration.
-        self._inventory_live: bool = False
+        # True once THIS connection announced itself on ``attributes``.
+        # ``attributes`` is published exactly once per MQTT connection, so a live
+        # copy of it is the one unambiguous "the device just connected" marker
+        # the firmware gives us - a retained replay of the same payload is merely
+        # the last connection's announcement.  Its ``supported_topics`` contents
+        # are not used: this flag records the announcement, nothing else.
+        self._connection_announced: bool = False
         # Incremented every time the device announces a NEW connection.  The
         # entity gate hangs its one-shot reconciliation off this, so the registry
         # is reconciled once per CONNECTION and never on a timer.
@@ -447,42 +470,26 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ------------------------------------------------------------------
     @property
     def capabilities(self) -> frozenset[str]:
-        """The capabilities this device has proven, by declaring or by sending.
+        """The capabilities this device has proven by publishing a topic.
 
-        The union is what makes "show only what was published" hold in both
-        directions: a topic in the retained inventory keeps its entities across
-        a Home Assistant restart even while the device is offline, and a topic
-        that only ever arrives because the device happened to publish it is
-        picked up as soon as the first message lands.
+        Both halves are evidence from the wire: a discovery config the unit
+        published live on this connection, or a state topic that actually
+        delivered a message.  Nothing here comes from the firmware's own
+        ``supported_topics`` claim, which is what makes "show what it publishes"
+        hold literally - a topic the device never sends justifies no entity, and
+        a topic it does send justifies one even when the inventory omits it.
         """
-        return frozenset(self._inventory | self._declared | self._observed)
+        return frozenset(self._declared | self._observed)
 
     @property
     def capabilities_known(self) -> bool:
-        """True once anything about this device's topic set is known.
+        """True once this device has published at least one topic.
 
         Used as the "is absence meaningful?" gate before pruning: with nothing
-        known, a missing capability is ignorance, not evidence that the feature
-        is absent.
+        published, a missing capability is ignorance, not evidence that the
+        feature is absent.
         """
-        return bool(self._inventory or self._declared or self._observed)
-
-    @property
-    def inventory_known(self) -> bool:
-        """True once the firmware's own ``supported_topics`` list has arrived.
-
-        Narrower than :attr:`capabilities_known`.  The inventory is the one
-        *complete* list the firmware publishes - it is replaced wholesale on
-        every connection - so a capability missing from it is a real absence,
-        which is what makes it the right gate for a destructive cleanup.  A
-        discovery config is not comparable in that way (the firmware never
-        withdraws one), which is why the two are tracked separately.
-
-        Nothing consults this yet; the destructive cleanup in
-        ``discovery_override.py`` keeps its own guard.  Kept as the documented
-        accessor for that gate.
-        """
-        return bool(self._inventory)
+        return bool(self._declared or self._observed)
 
     @property
     def live_seen(self) -> bool:
@@ -490,32 +497,34 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self._live_seen
 
     @property
-    def connection_declared(self) -> bool:
-        """True once the CURRENT connection published its own topic list.
+    def connection_announced(self) -> bool:
+        """True once the CURRENT connection announced itself on ``attributes``.
 
-        This is the only safe gate for the destructive cleanup: it means the
-        device has just told us, on this very connection, what it implements, so
-        anything else still sitting on the discovery topic is left over from an
-        earlier connection and may be deleted.  Without it, a broker that merely
-        replayed old payloads would look like a device that supports them.
+        The only safe gate for a destructive cleanup: it means the device has
+        just said it is connected, so what it publishes from now on is this
+        round's truth and anything else still sitting on the discovery topic is
+        left over from an earlier connection.  Without it, a broker that merely
+        replayed old retained payloads would look like a device that supports
+        them.
         """
-        return self._inventory_live
+        return self._connection_announced
 
     @callback
     def _begin_connection(self) -> None:
         """Forget everything the previous connection proved, and say so.
 
         Called the moment the device announces itself on a new connection.  What
-        it published live from now on is the whole truth; the retained history
+        it publishes live from now on is the whole truth; the retained history
         the broker replayed to us - possibly from a different firmware build, or
         from a unit that linked over MQTTS - must no longer grant any entity.
-        The inventory itself is replaced by the caller with the freshly
-        announced list, so it is deliberately not cleared here.
+        Both halves are cleared, so an empty set means exactly "this connection
+        has not published this yet"; the burst the online notice triggers is what
+        fills them back in.
         """
         self.session += 1
         self._observed.clear()
         self._declared.clear()
-        self._inventory_live = True
+        self._connection_announced = True
         _LOGGER.warning(
             "Hoymiles %s announced a new connection (session %d); its entities "
             "will follow what this connection publishes",
@@ -835,12 +844,12 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @callback
     def add_capability(self, capability: str) -> None:
-        """Record a capability discovered outside ``supported_topics``.
+        """Record a capability proven by a discovery config the device published.
 
-        Several features have no ``supported_topics`` entry - the multi phase
-        output limit and every ``button`` / ``switch`` object are only visible as
-        their own discovery config - so ``discovery_override.py`` reports each
-        one here as it arrives.
+        Several features have no state topic at all - the multi phase output
+        limit and every ``button`` / ``switch`` object are only visible as their
+        own discovery config - so ``discovery_override.py`` reports each one here
+        as it arrives.
 
         The caller is responsible for only reporting a config the firmware
         published **live**.  A config that merely came back as a retained replay
@@ -866,8 +875,7 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Returns True when this is the first time it was seen, which is the
         moment the platforms get a chance to add entities for it.
         """
-        if capability in self._observed or capability in self._declared \
-                or capability in self._inventory:
+        if capability in self._observed or capability in self._declared:
             self._observed.add(capability)
             return False
 
@@ -901,72 +909,64 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @callback
     def _handle_attributes(self, msg: Any) -> None:
-        """Record which topics the firmware says it implements.
+        """Act on the device announcing that it (re)connected.
 
-        The payload is ``{"supported_topics": {"<cap>": "<topic>", ...}}``.  Only
-        the keys matter: the values are topics we already know, and trusting
-        them would let a firmware change point our subscriptions somewhere else.
+        ``attributes`` is published exactly once per MQTT connection, which makes
+        a live copy the one unambiguous "I am connected now" marker the firmware
+        gives us.  That is the whole of its authority here: it resets the
+        evidence collected for the previous connection and then refreshes the
+        entities so that this round is judged on what the device is about to
+        publish.
+
+        The ``supported_topics`` list inside the payload is deliberately NOT read
+        into the capability set.  It is an advisory claim, and both directions of
+        it were observed to be wrong on real hardware: a build that omits a topic
+        it really sends, and a listed entry the unit never publishes.  Entities
+        therefore follow the topics the device actually publishes - a live
+        discovery config, or a state topic that delivers a message - and never
+        this list.  It is still logged, because it is the firmware's own
+        description of itself and the most useful thing to have in a bug report
+        when a topic is missing.
         """
         live = getattr(msg, "retain", True) is False
         if live:
             self._live_seen = True
-            # ``attributes`` is published exactly once per MQTT connection, so a
-            # live copy *is* the device saying "I just connected, this is my topic
-            # set".  No debouncing: a power cycle a few seconds after a reconnect
-            # is still a new connection, and treating it as the old one would skip
+            # No debouncing: a power cycle a few seconds after a reconnect is
+            # still a new connection, and treating it as the old one would skip
             # the cleanup for the burst it is about to send.  A duplicate would at
             # worst buy one redundant, idempotent pass.
             self._begin_connection()
 
-        declared: set[str] = set()
-        try:
-            payload = json.loads(msg.payload)
-        except (ValueError, TypeError):
-            _LOGGER.debug("Invalid JSON on %s: %s", msg.topic, msg.payload)
-            payload = None
-        if isinstance(payload, dict):
-            supported = payload.get("supported_topics")
-            if isinstance(supported, dict):
-                declared = {str(key) for key in supported}
-
-        if declared:
-            # Replace, never union: the firmware publishes its COMPLETE topic
-            # list on every connection, so a key missing from this payload is a
-            # feature this build does not have.  Unioning would make the set grow
-            # forever and the page keep advertising options the device already
-            # dropped.
-            self._inventory = declared
-            self._capabilities_ready.set()
+        claimed = sorted(_parse_supported_topics(msg.payload))
+        if claimed:
             _LOGGER.info(
-                "Hoymiles %s declares %d topics: %s",
+                "Hoymiles %s announces %d topics: %s (advisory only; entities "
+                "follow what it publishes)",
                 self.dev_id,
-                len(self._inventory),
-                ", ".join(sorted(self._inventory)),
+                len(claimed),
+                ", ".join(claimed),
             )
 
-        if live or declared:
-            # Notify exactly once, whatever the payload looked like.  A live copy
-            # is the reconnect signal and the session has just changed, so the
-            # listeners must run even when the payload that followed was
-            # unusable - the session bump alone is what arms the
-            # once-per-connection reconciliation in ``entity_gate``, and notifying
-            # only on a parseable inventory would leave a malformed announcement
-            # with the gates still armed against the session before it.  And when
-            # the inventory IS known they must run too: ``supported_topics`` is
-            # not the whole picture (the device also publishes discovery configs
-            # and state topics absent from it), so the cleanup is scheduled from
-            # here rather than from a visible capability change.
-            self.async_set_updated_data(dict(self.data))
-
         if live:
-            # The device has just announced itself and Home Assistant has just
-            # refreshed what it holds for it (the notification above runs the
-            # entity gate synchronously).  Answer with the online notice: the
-            # firmware reads ``online`` on ``homeassistant/status`` as "rebuild
-            # your discovery payloads and re-publish your whole topic set", which
-            # is what makes the round complete - the device sends its burst, the
-            # discovery patcher reports the objects it saw live, and any entity
-            # this connection justifies is added back.
+            # The session has just moved, so the listeners must run even when the
+            # payload was unparseable - the session bump alone is what arms the
+            # once-per-connection reconciliation in ``entity_gate``.  Nothing is
+            # added here: ``_begin_connection`` cleared the capability set, and it
+            # is refilled by the burst this notification is about to trigger.
+            self.async_set_updated_data(dict(self.data))
+            # A connection announcement also releases platform setup from its
+            # wait: the sets were just cleared, so continuing to wait for them
+            # would only delay the setup that the burst is about to feed.  The
+            # platforms then start with the ungated entities and the gate adds
+            # the rest as each topic arrives.
+            self._capabilities_ready.set()
+
+            # Answer with the online notice: the firmware reads ``online`` on
+            # ``homeassistant/status`` as "rebuild your discovery payloads and
+            # re-publish your whole topic set".  That round trip is what makes
+            # this design work - the set was just cleared, so the entities that
+            # come back are exactly the ones the device re-declares by
+            # publishing.
             #
             # Only on a live copy.  The retained replay the broker hands us at
             # subscribe time is not a connection, and answering it would restart
@@ -990,8 +990,11 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             self._unsubscribes.append(unsub)
 
-        # The retained inventory of topics this firmware implements.  Subscribed
-        # before anything else reads it, so platforms can gate on it.
+        # The device's connection announcement.  Subscribed before the platforms
+        # ask for capabilities, because a live copy of this payload is the only
+        # "I just connected" signal the firmware sends - it is what resets the
+        # evidence for the previous connection and triggers the re-declaration
+        # that refills it.
         self._unsubscribes.append(
             await mqtt_util.mqtt.async_subscribe(
                 self.hass,
@@ -1237,7 +1240,7 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not available:
             self._declared.clear()
             self._live_seen = False
-            self._inventory_live = False
+            self._connection_announced = False
             # Remember *when* it fell silent: comparing this day against the day
             # it comes back is the only way to know its 「今日」 counters crossed a
             # midnight while it was away.  See ``today_counters_stale``.

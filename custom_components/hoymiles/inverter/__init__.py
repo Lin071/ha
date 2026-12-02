@@ -53,11 +53,11 @@ async def async_setup_inverter_entry(
     # registers itself comply with Home Assistant's per-domain schemas.  See
     # discovery_override.py for the list of patches; it is a no-op once the
     # firmware ships compliant payloads.
-    # Some capabilities have no ``supported_topics`` entry - the multi phase
-    # output limit only exists as its own discovery object - so the patcher
-    # reports what it sees and the coordinator merges it into the same set.  The
-    # callback is installed before the subscription starts, otherwise a retained
-    # config could arrive before anybody listens.
+    # Several capabilities have no state topic at all - the multi phase output
+    # limit only exists as its own discovery object - so the patcher reports what
+    # it sees live and the coordinator merges it into the same set.  The callback
+    # is installed before the subscription starts, otherwise a retained config
+    # could arrive before anybody listens.
     patcher = FirmwareDiscoveryPatcher(hass, dev_id)
     patcher.on_object = lambda name, present: (
         coordinator.add_capability(name) if present else None
