@@ -2572,9 +2572,18 @@ function _hmControlRegister() {
       const showReboot = this._config.show_reboot !== undefined
         ? this._config.show_reboot !== false
         : this._hasEntity("reboot", "button");
-      const showSwitch = this._config.show_switch !== undefined
-        ? this._config.show_switch !== false
-        : this._hasEntity("switch", "switch");
+      /* The power switch is a micro storage feature and is removed by SKU, the
+         same way `showPhase` is.  `switch/<dev>/set` is declared on every model,
+         so the entity test would keep putting the row on a grid-tied micro
+         inverter, where "开关机" only ever toggles the AC output relay - a
+         control the firmware already exposes as 功率控制 0 W.  The PID is
+         authoritative and needs no entity, so it is checked first; the config
+         flag can still drop the row elsewhere, but can no longer bring it back
+         on this family. */
+      const showSwitch = !this._isInverter()
+        && (this._config.show_switch !== undefined
+          ? this._config.show_switch !== false
+          : this._hasEntity("switch", "switch"));
 
       /* Layout, the same one the micro storage page uses: a grid of cards, one
          per control family, instead of a single card holding grey blocks.  A

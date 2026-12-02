@@ -367,8 +367,17 @@ _ROLE_SYSTEM_KEY = "g2_role_system_view"
 #                  one id - which is exactly the shape such a dashboard still
 #                  has.  See :func:`_async_upgrade_layout` and
 #                  :func:`_migrate_energy_growth`
+#   40             the power switch is gone from a micro inverter's Control
+#                  card.  The firmware declares ``switch_ctrl`` on every model,
+#                  so the card's entity test kept rendering a 设备开关 row whose
+#                  only effect was to toggle the AC output relay - a control
+#                  功率控制 already provides (0 W).  The card now removes the row
+#                  by SKU (``INVERTER_PIDS``), and this revision stamps
+#                  ``show_switch: False`` into the stored card so the intent
+#                  survives a restart and a stale registry row cannot undo it.
+#                  See :func:`_migrate_control_cards`.
 _LAYOUT_KEY = "g2_layout"
-_LAYOUT_VERSION = 39
+_LAYOUT_VERSION = 40
 
 # The view titles an earlier release wrote.  Used together with the absence of
 # ``icon`` / ``max_columns`` as the fingerprint of an untouched old dashboard, so
@@ -1864,7 +1873,7 @@ async def _async_upgrade_layout(
 
 
 def _migrate_control_cards(config: dict[str, Any], dev_id: str) -> bool:
-    """Drop the TOU plan row from a micro inverter's Control card.
+    """Drop two storage-only rows from a micro inverter's Control card.
 
     An earlier release created the ``tou_*`` entities on every model, so the
     Control card of a micro inverter grew a "Get TOU plan" row - a button that
@@ -1875,9 +1884,17 @@ def _migrate_control_cards(config: dict[str, Any], dev_id: str) -> bool:
     :func:`_build_views` from regenerating them.
 
     Only a card that really is the inverter layout is touched: the storage unit
-    keeps its TOU editor, and its Control card is left byte-for-byte alone.  A
-    dashboard where the row was re-enabled by hand is not overridden either - the
-    key is only written where it is still absent.
+    keeps its TOU editor and its power switch, and its Control card is left
+    byte-for-byte alone.  A dashboard where a row was re-enabled by hand is not
+    overridden either - each key is only written where it is still absent.
+
+    The power switch is dropped here for the same reason: a grid-tied micro
+    inverter does declare ``switch_ctrl``, so the card kept rendering a 设备开关
+    row whose only effect was to toggle the AC output relay - a control the
+    firmware already exposes through 功率控制.  ``show_switch: False`` pins that
+    into the stored config, and the card additionally removes the row by SKU
+    (``INVERTER_PIDS``), so neither a registry row left over from an older build
+    nor a hand-edited ``show_switch: True`` can bring it back.
 
     The ``entities.output_power`` pin an older release wrote is removed here as
     well, for the same reason it is no longer generated: ``number.<dev>`` is
@@ -1906,10 +1923,19 @@ def _migrate_control_cards(config: dict[str, Any], dev_id: str) -> bool:
             else:
                 card.pop("entities", None)
             changed = True
-        if "show_tou" in card:
-            continue
-        card["show_tou"] = False
-        changed = True
+        if "show_tou" not in card:
+            card["show_tou"] = False
+            changed = True
+        # The power switch is a micro storage feature.  A micro inverter still
+        # declares `switch_ctrl`, so the card's entity test kept rendering a
+        # 设备开关 row whose only effect was to toggle the AC output relay.  The
+        # card itself now drops the row by SKU; this pins the same decision into
+        # the stored config so the dashboard records it too.  Written only where
+        # absent, like `show_tou`, so the migration stays idempotent and a value
+        # the user typed by hand is left exactly as written.
+        if "show_switch" not in card:
+            card["show_switch"] = False
+            changed = True
 
     return changed
 
@@ -4663,6 +4689,15 @@ def _build_inverter_views(
                             # entity being absent, so a registry row left over
                             # from an older build cannot bring the button back.
                             "show_tou": False,
+                            # The power switch is a micro storage feature.  The
+                            # firmware does declare `switch_ctrl` on a grid-tied
+                            # unit (see the inventory listed above), so the card's
+                            # entity test would keep rendering a 设备开关 row
+                            # whose only effect is to toggle the AC output relay
+                            # - a control 功率控制 0 W already provides.  Written
+                            # here as well as being removed by SKU inside the
+                            # card, so the intent is visible in the dashboard.
+                            "show_switch": False,
                             # No ``entities`` pin here, deliberately. Both
                             # `power_ctrl` and `output_power` are plain `number`
                             # entities and the firmware names them all after the
