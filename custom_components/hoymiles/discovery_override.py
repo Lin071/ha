@@ -147,6 +147,12 @@ CapabilityListener = Callable[[frozenset[str]], None]
 # always reconnects, which is a far longer gap than this.
 CAP_BURST_S: Final = 6.0
 
+# How long the echo of our own discovery publish is expected to come back.  The
+# broker delivers it within milliseconds, but the publish is fire-and-forget, so
+# the window is generous while still being short enough that a guard left behind
+# by a broker that does not echo can never swallow the device's next publish.
+OWN_PUBLISH_GRACE_SECONDS: float = 10.0
+
 # Discovery objects whose firmware entity is replaced by integration entities.
 #
 # V0.6.2 published one config per control, whose command topic took an object:
@@ -497,6 +503,10 @@ class FirmwareDiscoveryPatcher:
         self._attrs_at: float | None = None
         self._capability_epoch = 0
         self._capability_ready = False
+        # Deadline by which the next *live* delivery on a topic is expected to be
+        # the echo of a payload this class published.  Consumed on first match, so
+        # one publish can absorb at most one echo - see `_is_own_publish`.
+        self._own_publishes: dict[str, float] = {}
         # The role the device reports (§32 ``role``), set by the coordinator.
         # ``None`` leaves every role dependent choice wide open, which is the safe
         # direction right after a restart.
@@ -631,8 +641,22 @@ class FirmwareDiscoveryPatcher:
         only configs / ``meta`` groups the unit publishes fresh afterwards (or
         in the same burst, see `CAP_BURST_S`) bring a card back.
         """
-        self._attrs_at = time.monotonic()
         self._capability_ready = True
+
+        # A retained copy is what the broker replays to a subscriber that
+        # arrived late - not the unit announcing anything *now*.  Treating it as
+        # the cut would wipe the page with no burst behind it to rebuild it, and
+        # the page would stay empty: the unit publishes this topic once per
+        # connection and then stays silent.  So the window only opens for a
+        # publication the unit made while we were listening.
+        if getattr(msg, "retain", True) is not False:
+            _LOGGER.debug(
+                "Ignoring retained profile snapshot for %s (not a live announcement)",
+                self.dev_id,
+            )
+            return
+
+        self._attrs_at = time.monotonic()
         self._capability_epoch += 1
         _LOGGER.debug(
             "Capabilities of %s reset: the unit described itself", self.dev_id
@@ -695,12 +719,41 @@ class FirmwareDiscoveryPatcher:
         self._unsubs.clear()
 
     @callback
+    def _is_own_publish(self, topic: str) -> bool:
+        """True when ``topic`` carries the echo of a payload we just wrote.
+
+        Consumed on first match: one publish produces at most one echo.  Expired
+        entries are dropped rather than trusted, because a broker that does not
+        echo would otherwise leave the guard armed and swallow the device's own
+        next publish of that topic.
+
+        Without this, the capability clock lies: we republish every config with
+        ``retain=True`` (to add availability), the broker hands that publish back
+        to our own subscription with ``retain`` clear, and `_note_capability`
+        would record our own correction as if the device had just announced it -
+        which is exactly the evidence `card_capabilities` is built to distrust.
+        """
+        deadline = self._own_publishes.pop(topic, None)
+        return deadline is not None and time.monotonic() < deadline
+
+    @callback
+    def _mark_own_publish(self, topic: str) -> None:
+        """Remember that the next live delivery on ``topic`` is ours."""
+        self._own_publishes[topic] = time.monotonic() + OWN_PUBLISH_GRACE_SECONDS
+
+    @callback
     def _on_discovery_message(self, msg: Any) -> None:
         """Rewrite or delete a firmware discovery payload when it is not right."""
         path = _object_path(msg.topic)
         if path is None:
             return
         retained = bool(getattr(msg, "retain", False))
+
+        if not retained and self._is_own_publish(msg.topic):
+            # The echo of a payload this class wrote.  It proves nothing about
+            # what the device implements, so it is neither a capability nor a
+            # reason to patch again.
+            return
 
         # An empty payload is how a retained config gets deleted - either by us
         # a moment ago or by somebody else.  Nothing left to do, and skipping
@@ -873,6 +926,7 @@ class FirmwareDiscoveryPatcher:
 
     async def _async_republish(self, topic: str, payload: str) -> None:
         """Publish the corrected payload, retained so it survives HA restarts."""
+        self._mark_own_publish(topic)
         try:
             await mqtt_util.async_publish(self.hass, topic, payload, qos=1, retain=True)
         except Exception:  # noqa: BLE001 - never break the entry on a publish error
@@ -888,6 +942,7 @@ class FirmwareDiscoveryPatcher:
         message from the broker; the topic then simply does not exist any more
         and drops out of the device's discovery topic set.
         """
+        self._mark_own_publish(topic)
         try:
             await mqtt_util.async_publish(self.hass, topic, "", qos=1, retain=True)
         except Exception:  # noqa: BLE001 - never break the entry on a publish error
@@ -898,6 +953,7 @@ class FirmwareDiscoveryPatcher:
 
 
 __all__ = [
+    "OWN_PUBLISH_GRACE_SECONDS",
     "PHASE_COMMAND_TEMPLATE",
     "SUPERSEDED_DISCOVERY_OBJECTS",
     "FirmwareDiscoveryPatcher",
