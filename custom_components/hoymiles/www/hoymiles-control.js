@@ -341,9 +341,17 @@ function _hmControlRegister() {
     { id: "power", label: "Power", zh: "功率" },
     { id: "temp", label: "Temperature", zh: "温度" },
   ];
-  /* What an unreported heater mode is displayed as. Kept as ``power`` rather
-     than ``disable`` so a unit that has not published its mode yet still shows
-     its setpoint instead of claiming the heater is off. */
+  /* The last-resort answer for the heater mode picker.
+     ``disable`` is what the firmware itself defaults to: the persisted
+     ``heat.mode`` is 0 (= disable) until someone sets it. Before this, the card
+     defaulted to ``power`` and therefore drew a 20 W setpoint on every unit
+     whose mode was simply not known yet - the setpoint row being the one thing
+     on that card that must never be invented.
+
+     This is only reached when the unit has **never** reported a mode: the card
+     first uses the live select entity and then the last mode the backend knows
+     (see `_heatMode`), because the firmware keeps ``event/state`` retained on
+     the broker and republishes it after every subscribe. */
   const HEAT_MODE_OFF = "disable";
 
   /* Ranges from the protocol, used when the entity that would report them is
@@ -1316,6 +1324,11 @@ function _hmControlRegister() {
       this._capsAt = 0;
       this._capsBusy = false;
       this._capsSig = "";
+      /* Last picker positions the backend reported (it keeps them in the
+         coordinator's state snapshot, so they survive the device going quiet and
+         Home Assistant replacing the select entities with `unavailable`). */
+      this._lastModes = null;
+      this._lastModesSig = "";
       /* Last EMS mode this card rendered. Drives the "left / re-entered MQTT
          control" reset - see `_watchEmsMode`. */
       this._lastEmsMode = undefined;
@@ -1432,9 +1445,18 @@ function _hmControlRegister() {
           color: var(--primary-text-color); white-space: nowrap;
           transition: background .15s, box-shadow .15s;
         }
+        /* The selected chip keeps Home Assistant's own look - a raised white pill
+           on the grey track - rather than a filled accent chip: that is what
+           every other segmented control in the UI does, and painting these blue
+           made the cards look like a different product. The pill is still worth
+           an explicit hairline outline: the track is the secondary background
+           colour (#e5e5e5 in the default theme), so white-on-grey only differs
+           by 1.27:1 and the 3 px shadow alone leaves the selected chip nearly
+           indistinguishable from its neighbours. */
         .seg button.on {
           background: var(--card-background-color, #fff);
-          box-shadow: 0 1px 3px rgba(0,0,0,.14); font-weight: 600;
+          box-shadow: 0 0 0 1px rgba(0, 0, 0, .12), 0 1px 3px rgba(0, 0, 0, .16);
+          font-weight: 600;
         }
         .seg button:disabled { opacity: .4; cursor: not-allowed; }
         .seg.danger button.on { color: var(--error-color); }
@@ -4998,11 +5020,21 @@ function _hmControlRegister() {
           && keys !== null;
         const epoch = Number(out && out.caps_epoch) || 0;
         this._caps = ready ? { epoch, keys: new Set(keys) } : null;
+        /* The last picker positions the unit reported, carried by the same
+           answer.  They are the fallback the mode pickers use when the select
+           entity has gone `unavailable` - see `_heatMode` / `_fanMode`.  Kept
+           apart from the caps signature so a mode change redraws on its own. */
+        const modeSig = (out && out.heat_mode) + "|" + (out && out.fan_mode);
+        this._lastModes = {
+          heat: (out && out.heat_mode) || "",
+          fan: (out && out.fan_mode) || "",
+        };
         const sig = this._caps
           ? epoch + ":" + Array.from(this._caps.keys).sort().join(",")
           : "";
-        if (sig !== this._capsSig) {
+        if (sig !== this._capsSig || modeSig !== this._lastModesSig) {
           this._capsSig = sig;
+          this._lastModesSig = modeSig;
           this.requestUpdate();
         }
       } catch (err) {
@@ -5993,10 +6025,17 @@ function _hmControlRegister() {
         if (live === this._fanModePending) this._fanModePending = null;
         else return this._fanModePending;
       }
-      return live;
+      /* Same fallback as `_heatMode`: the last mode the unit reported, so a
+         picker that lost its entity to `unavailable` still shows the truth. */
+      return live || this._modes().fan;
     }
 
-    /** The mode to highlight in the picker: unknown counts as off. */
+    /** The mode to highlight in the picker.
+     *
+     * Unknown falls back to the last mode the backend knows (see `_fanMode`) and
+     * only then counts as off, which is what a unit that has never reported a
+     * mode is doing anyway.
+     */
     _fanModeShown() {
       return this._fanMode() || FAN_MODE_UNKNOWN;
     }
@@ -6096,6 +6135,14 @@ function _hmControlRegister() {
      * flight. Kept apart from `_heatModeLive` on purpose: the picker must react
      * to the click, while the slider's RANGE must not follow it until the
      * device has actually moved (see `_heatRange`).
+     *
+     * Falls back to the **last mode the unit reported** when the select entity is
+     * `unavailable` - i.e. while the unit is quiet.  That is not a guess: the
+     * firmware publishes ``event/state`` as a retained full snapshot and forces
+     * one out right after every subscribe, so the broker always holds it and the
+     * coordinator keeps it in memory.  Home Assistant hides it by marking the
+     * entity unavailable, which is why ``hoymiles/device/info`` carries the same
+     * two values.
      */
     _heatMode() {
       const live = this._heatModeLive();
@@ -6103,15 +6150,32 @@ function _hmControlRegister() {
         if (live === this._heatModePending) this._heatModePending = null;
         else return this._heatModePending;
       }
-      return live;
+      return live || this._modes().heat;
     }
 
+    /** The last modes the backend knows, for when the entities went unavailable. */
+    _modes() {
+      const seen = this._lastModes;
+      return { heat: (seen && seen.heat) || "", fan: (seen && seen.fan) || "" };
+    }
+
+    /** The mode to highlight in the picker.
+     *
+     * The order is: what the unit reports now, the last mode the backend knows it
+     * reported, and only then ``disable``.  The last resort matches the firmware,
+     * whose persisted ``heat.mode`` is 0 (= disable) until someone sets it - which
+     * is a far better answer than the old ``power`` fallback, that drew a 20 W
+     * setpoint for a unit nobody had heard from.
+     */
     _heatModeShown() {
-      return this._heatMode() || "power";
+      return this._heatMode() || HEAT_MODE_OFF;
     }
 
     /** §40: switch the mode, and publish the state that goes with it. */
     _setHeatMode(mode) {
+      /* Compared against the mode the card is showing, which already includes the
+         last value the backend knows - so clicking the highlight is a no-op and
+         clicking any other chip always publishes. */
       if (!mode || mode === this._heatMode()) return;
       this._heatModePending = mode;
       /* The same draft means 200 W in one mode and 200 °C in the other, so it
