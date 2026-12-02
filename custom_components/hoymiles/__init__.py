@@ -18,6 +18,7 @@ inverter behaviour.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
+from . import mqtt_util
 from .const import (
     CONF_CREATE_DASHBOARD,
     CONF_DEV_ID,
@@ -32,7 +34,9 @@ from .const import (
     FRONTEND_ASSETS,
     FRONTEND_IMAGES,
     FRONTEND_URL,
+    PAYLOAD_HA_ONLINE,
     PLATFORMS,
+    T_HA_STATUS,
     device_family,
 )
 from .coordinator import HoymilesCoordinator
@@ -52,6 +56,48 @@ from .services import async_setup_services
 from .ws_api import async_register as async_register_ws_api
 
 _LOGGER = logging.getLogger(__name__)
+
+# ``homeassistant/status`` is a broadcast every MQTT device family subscribes to,
+# so the notice below is sent once per setup burst instead of once per device.
+_BIRTH_DEBOUNCE_S: float = 3.0
+_LAST_BIRTH: float = 0.0
+
+
+async def _async_announce_ha_online(hass: HomeAssistant) -> None:
+    """Publish ``homeassistant/status = online`` so the units re-announce.
+
+    The firmware rebuilds its discovery payloads - and republishes the topics of
+    the current profile - only after it reads ``online`` on this topic, starting
+    with ``sensor/<dev_id>/attributes``.  That matters here because the
+    integration treats a **live** ``attributes`` message as "my profile changed,
+    forget the old cards" and rebuilds the Control page from what the unit
+    publishes next.
+
+    Home Assistant publishes the birth message once, when its MQTT integration
+    connects.  ``manifest.json`` makes ``mqtt`` a dependency, so that is
+    *before* this integration has subscribed to anything: the unit's answer
+    bounces off a topic nobody is listening to, and the unit then stays silent
+    for the rest of the process.  The Control page keeps whatever the broker had
+    retained - and after the retained snapshot is no longer accepted as a live
+    announcement, that means no cards at all.
+
+    Sending the notice again once our subscriptions are in place closes that
+    window.  Debounced because ten storage entries set up together must not
+    reset every device ten times.  Never raises: a notification failure must not
+    break setup.
+    """
+    global _LAST_BIRTH
+    now = time.monotonic()
+    if now - _LAST_BIRTH < _BIRTH_DEBOUNCE_S:
+        return
+    _LAST_BIRTH = now
+    try:
+        await mqtt_util.async_publish(
+            hass, T_HA_STATUS, PAYLOAD_HA_ONLINE, qos=1, retain=False
+        )
+        _LOGGER.debug("Announced Home Assistant online on %s", T_HA_STATUS)
+    except Exception:  # noqa: BLE001 - never break setup over a notification
+        _LOGGER.debug("Could not announce Home Assistant online", exc_info=True)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -82,6 +128,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "patcher": patcher,
         "dev_id": dev_id,
     }
+
+    # Both subscriptions above are in place, so the unit's answer to the online
+    # notice lands on a listener instead of bouncing off an unsubscribed topic.
+    # It is what makes the Control page rebuild itself on a fresh install: the
+    # unit re-announces ``attributes`` (live) and then the topics it supports.
+    await _async_announce_ha_online(hass)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
