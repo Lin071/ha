@@ -226,8 +226,31 @@ def _managed_patches(dev_id: str) -> dict[str, PatchFn]:
 
 
 def _removed_objects(dev_id: str) -> frozenset[str]:
-    """Discovery object paths that are stale and must be deleted."""
-    return frozenset(obj.format(dev_id=dev_id) for obj in LEGACY_DISCOVERY_OBJECTS)
+    """Discovery object paths that must be deleted rather than published.
+
+    Two very different reasons end up in this set.
+
+    ``LEGACY_DISCOVERY_OBJECTS`` are the retired ``text/<dev_id>/tou_*``
+    objects: nothing publishes them any more, and the retained copies the broker
+    keeps are what resurrected a dead feature on every restart.
+
+    ``switch/<dev_id>`` is here because it is the one object the integration
+    does **not** want even though the firmware keeps offering it.  Removing it
+    by pruning instead of deleting was tried and does not work: the firmware
+    publishes this config *before* ``attributes`` on every connection, so the
+    keep-set reset at that marker drops it, the prune deletes it - and the next
+    reconnect publishes it again, leaving 设备开关 on the dashboard for a minute
+    after every link-up.  Answering every publish of the topic with an empty
+    retained payload instead makes the removal immediate and stable, and it also
+    survives a restart because the replayed retained copy is deleted on sight.
+
+    The consequence is deliberate: nothing calls ``switch/<dev_id>/set`` any
+    more, so 开机/关机 through this entity is gone.
+    """
+    return frozenset(
+        {obj.format(dev_id=dev_id) for obj in LEGACY_DISCOVERY_OBJECTS}
+        | {f"switch/{dev_id}"}
+    )
 
 
 def _object_path(topic: str) -> str | None:
@@ -606,7 +629,10 @@ class FirmwareDiscoveryPatcher:
             _LOGGER.warning("Unable to remove stale discovery config on %s", topic, exc_info=True)
             return
 
-        _LOGGER.info("Removed stale MQTT discovery config on %s", topic)
+        # WARNING, like the prune summary: a custom integration gets no INFO in
+        # the default log level, and this is the one line that proves an entity
+        # was taken off the broker rather than merely being hidden.
+        _LOGGER.warning("Removed stale MQTT discovery config on %s", topic)
 
     # ------------------------------------------------------------------
     # pruning stale retained configs
@@ -691,19 +717,6 @@ class FirmwareDiscoveryPatcher:
                     continue
                 node, _, path = key.partition("|")
                 if not (node in retired_nodes or (node == self.dev_id and path in managed)):
-                    continue
-                if path == f"switch/{self.dev_id}":
-                    # The power switch is deliberately outside this policy.  The
-                    # firmware re-publishes its config *before* ``attributes`` on
-                    # every single connection, so judging it by the "published
-                    # after the marker" rule would delete it on one connection
-                    # and keep it on the next - the entity would flap in and out
-                    # of the dashboard on every reconnect.  Latest measurement on
-                    # four units: switch config before the marker on 4/4, after
-                    # on 0/4.  ''const.CAP_SWITCH'' documents it as a command-only
-                    # capability, and the entity itself is the firmware's own
-                    # discovery object, so it is left exactly as the device
-                    # declares it.
                     continue
                 # A single silent connection is not proof that the object is gone.
                 # See ``PRUNE_CONFIRMATIONS``: the same unit was measured
