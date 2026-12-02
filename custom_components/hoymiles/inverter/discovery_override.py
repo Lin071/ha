@@ -414,24 +414,33 @@ class FirmwareDiscoveryPatcher:
         describes some earlier connection - resetting on it would throw away
         the live evidence of the connection currently running.
 
-        **Only** ``_seen_objects`` is cleared, deliberately.  ``_live_topics``
-        is the keep-set the prune compares against, and it must keep everything
-        this process has seen the device publish live: it is cleared at the end
-        of a successful prune, and by nothing else.  Clearing it here looked
-        symmetric but is a trap - the online notice that follows this message
-        makes the device re-emit its whole burst, and the discovery objects this
-        integration has already patched are filtered out of that re-emission by
-        ``_is_own_publish`` (they are echoes of our own retained writes).  The
-        keep-set then shrinks to the handful of unpatched objects and the prune
-        deletes the rest - measured: 7 objects down to 2, with ``switch``,
-        ``ems_mode``, ``power_ctrl`` and ``output_power`` all removed from the
-        broker.
+        Both evidence sets are cleared, which is what makes a connection start
+        from an empty slate: only what the device publishes **after** this
+        marker may justify an entity or keep a retained config on the broker.
+
+        ``_live_topics`` is cleared here as well, and that is deliberate.  It is
+        the keep-set the prune compares against, so clearing it turns the prune
+        from "objects seen at any point in this process" into "objects this
+        connection re-declared **after** announcing itself".  Anything the
+        device published *before* ``attributes`` is therefore treated exactly
+        like a leftover from an earlier connection, which is what the ordering
+        on the wire says it is: measured on four units, ``switch/<dev>/config``
+        arrives ~0.2 s **before** ``attributes`` and is never re-published
+        afterwards, while ``number`` / ``select`` / ``button`` all are, within
+        ~1.5 s of it.
+
+        This is only safe because our **own** patched-payload echoes are now put
+        back into ``_live_topics`` (see ``_on_discovery_message``).  They used to
+        be dropped there, which is why clearing the set here once shrank the
+        keep-set to the unpatched objects and deleted ``switch``, ``ems_mode``,
+        ``power_ctrl`` and ``output_power`` - measured as 7 objects down to 2.
         """
         if getattr(msg, "retain", True) is not False:
             return
         self._seen_objects.clear()
+        self._live_topics.clear()
         _LOGGER.debug(
-            "New connection announced on %s; object report set reset",
+            "New connection announced on %s; object report and keep sets reset",
             msg.topic,
         )
 
@@ -682,6 +691,19 @@ class FirmwareDiscoveryPatcher:
                     continue
                 node, _, path = key.partition("|")
                 if not (node in retired_nodes or (node == self.dev_id and path in managed)):
+                    continue
+                if path == f"switch/{self.dev_id}":
+                    # The power switch is deliberately outside this policy.  The
+                    # firmware re-publishes its config *before* ``attributes`` on
+                    # every single connection, so judging it by the "published
+                    # after the marker" rule would delete it on one connection
+                    # and keep it on the next - the entity would flap in and out
+                    # of the dashboard on every reconnect.  Latest measurement on
+                    # four units: switch config before the marker on 4/4, after
+                    # on 0/4.  ''const.CAP_SWITCH'' documents it as a command-only
+                    # capability, and the entity itself is the firmware's own
+                    # discovery object, so it is left exactly as the device
+                    # declares it.
                     continue
                 # A single silent connection is not proof that the object is gone.
                 # See ``PRUNE_CONFIRMATIONS``: the same unit was measured

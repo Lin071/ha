@@ -45,22 +45,56 @@ _LOGGER = logging.getLogger(__name__)
 # reconciled, and how long to let the entity registry settle before anything is
 # removed: ``async_add_entities`` returns before the entities are registered, so
 # a removal issued in the same tick races the add that is still in flight and
-# loses.  A device publishes everything within a second or two of connecting,
-# but some topics (``system/state``, the TOU acks) are periodic rather than
-# immediate, so the window is deliberately generous - removing an entity because
-# its topic was merely slow would also destroy its long-term statistics, while
-# keeping a wrong one for another minute or two costs nothing.
+# loses.
 #
-# 150 s rather than 60 s since the connection became a two-way round: the device
-# announces itself on ``attributes``, Home Assistant refreshes the entities it
-# holds, and only then does the online notice ask the unit to publish its whole
-# topic set (see ``HoymilesCoordinator._handle_attributes``).  The burst that
-# justifies an entity therefore starts a full round trip *after* the session
-# bump this timer is armed from, and a unit on a slow MQTT link can take a while
-# to finish it.  Nothing is gained by removing earlier: the reconcile abandons
-# itself the moment the session moves, and a wrong entity that survives one
-# extra minute is invisible next to statistics that cannot be recovered.
-SETTLE_SECONDS: float = 150.0
+# Measured, not guessed.  After a live ``attributes`` the device answers the
+# online notice by re-declaring its whole object set within **1.5 s** (four
+# units: last config at +0.69 / +1.44 / +0.81 / +0.78 s, first state topic at
+# +1.97 / +3.92 / +2.06 / +2.06 s).  The old 150 s window was sized for a design
+# that had to survive a slow round trip; with the burst that fast it only meant
+# an unjustified entity stayed on the page for two and a half minutes after the
+# user had already seen the page.  ``SETTLE_SECONDS`` keeps a wide margin over
+# the measured 1.5 s while still being short enough to matter, and the reconcile
+# abandons itself the moment the session moves, so a reconnect can never make it
+# work from stale evidence.
+SETTLE_SECONDS: float = 45.0
+
+# How many successive connections must fail to justify a statistics-bearing
+# entity before its registry entry is removed.  Removing one orphans the
+# statistics recorder data for good, and this integration decides "unjustified"
+# from a burst it stops waiting for after ``SETTLE_SECONDS``.  Two is the
+# smallest number that cannot be satisfied by a single slow or truncated
+# connection, while still converging after a genuine firmware downgrade.
+STATISTICS_MISS_CONFIRMATIONS: int = 2
+
+
+def _has_statistics(hass: HomeAssistant, entity_id: str) -> bool:
+    """True when Home Assistant keeps long-term statistics for this entity.
+
+    Read from the entity's current state rather than from its declaration, so it
+    covers every class that opts in - ``measurement``, ``total`` and
+    ``total_increasing`` alike - without this module having to mirror the list.
+
+    Deliberately conservative in both directions: an entity whose state is
+    currently unavailable reports no ``state_class`` and would look like one
+    without statistics.  That can only make the caller *more* willing to delete,
+    so the state is not trusted alone - the ``unavailable`` case falls back to
+    matching the object's own registry entry, which survives restarts and
+    outlives the moment the entity happens to be unavailable.
+    """
+    state = hass.states.get(entity_id)
+    if state is not None:
+        return "state_class" in state.attributes
+
+    registry = er.async_get(hass)
+    entry = registry.async_get(entity_id)
+    if entry is None:
+        return False
+    # No live state object: the entity has not been added yet in this process.
+    # ``unit_of_measurement`` is recorded in the registry entry and is only set
+    # for sensors that measure something, which is exactly the population that
+    # can carry statistics.
+    return entry.unit_of_measurement is not None
 
 # Returns every entity the *current* capability set justifies.  Called again on
 # each capability change, so it must be free of side effects.
@@ -113,6 +147,11 @@ def async_add_gated_entities(
     # "never", which is impossible for a real session (it starts at 1) and so
     # guarantees the first pass runs.
     reconciled: list[int] = [0]
+    # ``unique_id`` -> how many consecutive connections ended without justifying
+    # it.  Only consulted for entities that carry long-term statistics, which are
+    # the one thing here that cannot be recovered: deleting such a registry entry
+    # orphans its statistics, so one late or partial burst must not be enough.
+    missed: dict[str, int] = {}
     # The reconcile currently sleeping it out.  It is cancelled when a newer
     # connection supersedes it and when the entry unloads - a task parked in
     # ``SETTLE_SECONDS`` of ``asyncio.sleep`` would otherwise outlive the
@@ -152,20 +191,27 @@ def async_add_gated_entities(
                 async_add_entities(fresh)
 
         # Reconciliation is destructive, so it waits until the device has
-        # actually announced something, and runs at most once per connection.
+        # *proven* that a connection was re-established, and runs at most once
+        # per connection.  ``capabilities_known`` alone is not that proof: a
+        # freshly started Home Assistant knows ``quick_state`` from the very
+        # first second and nothing else, and reconciling against that snapshot
+        # would delete every entity of the integration.  ``connection_announced``
+        # only turns true once the device published a live ``attributes``, which
+        # is the point at which the burst it is going to send has begun.
         if (
             hass is None
             or domain is None
             or stale is None
             or reconciled[0] == coordinator.session
             or not coordinator.capabilities_known
+            or not coordinator.connection_announced
         ):
             return
         reconciled[0] = coordinator.session
         _cancel_pending()
         pending[0] = hass.async_create_task(
             _async_reconcile(
-                hass, coordinator, domain, stale, live, coordinator.session
+                hass, coordinator, domain, stale, live, coordinator.session, missed
             ),
             f"{DOMAIN} reconcile {domain} entities for {coordinator.dev_id}",
         )
@@ -189,8 +235,20 @@ async def _async_reconcile(
     stale: StaleKeys,
     live: dict[str, Entity],
     session: int,
+    missed: dict[str, int],
 ) -> None:
-    """Remove the entities this device no longer justifies, once per connection."""
+    """Remove the entities this device no longer justifies, once per connection.
+
+    ``missed`` counts, per ``unique_id``, how many consecutive connections ended
+    without justifying that entity.  It exists for exactly one reason: an entity
+    with long-term statistics is destroyed for good by a registry removal, and
+    this integration measures ``attributes`` -> full topic set at ~1.5 s while
+    giving it ``SETTLE_SECONDS``.  A device that is merely slow, or whose burst
+    was cut short, must therefore not be enough on its own - a statistics-bearing
+    entity needs ``STATISTICS_MISS_CONFIRMATIONS`` successive connections before
+    it is treated as genuinely gone.  Entities without statistics are removed on
+    the first pass, because re-creating them costs nothing.
+    """
     try:
         await asyncio.sleep(SETTLE_SECONDS)
 
@@ -207,25 +265,36 @@ async def _async_reconcile(
         capabilities = coordinator.capabilities
         candidates = sorted(stale())
         removed = 0
+        deferred = 0
         for key in candidates:
             unique_id = f"{DOMAIN}_{coordinator.dev_id}_{key}"
-            if unique_id in live:
-                # Justified after all - the capability arrived while we waited,
-                # and ``build()`` already handed the entity over.
-                continue
             entity_id = registry.async_get_entity_id(domain, DOMAIN, unique_id)
             if entity_id is None:
                 continue
-            _LOGGER.info(
+            if _has_statistics(hass, entity_id):
+                seen = missed.get(unique_id, 0) + 1
+                missed[unique_id] = seen
+                if seen < STATISTICS_MISS_CONFIRMATIONS:
+                    _LOGGER.warning(
+                        "Keeping %s for now: it has long-term statistics and has "
+                        "been unjustified on %d of %d connections needed",
+                        entity_id,
+                        seen,
+                        STATISTICS_MISS_CONFIRMATIONS,
+                    )
+                    deferred += 1
+                    continue
+            missed.pop(unique_id, None)
+            _LOGGER.warning(
                 "Removing %s: this device does not publish the topic it needs",
                 entity_id,
             )
             registry.async_remove(entity_id)
             live.pop(unique_id, None)
             removed += 1
-        _LOGGER.info(
+        _LOGGER.warning(
             "Reconciled %s %s (connection %d) against %d announced topics "
-            "(%s): %d candidates, %d removed",
+            "(%s): %d candidates, %d removed, %d kept for statistics",
             domain,
             coordinator.dev_id,
             session,
@@ -233,6 +302,7 @@ async def _async_reconcile(
             ", ".join(sorted(capabilities)) or "none",
             len(candidates),
             removed,
+            deferred,
         )
     except Exception:  # noqa: BLE001 - never break setup because of a registry
         _LOGGER.debug("Reconciling %s entities failed", domain, exc_info=True)

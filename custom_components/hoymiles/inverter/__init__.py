@@ -18,8 +18,12 @@ from pathlib import Path
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STARTED,
+    EVENT_HOMEASSISTANT_STOP,
+)
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 
 from .const import (
     CONF_CREATE_DASHBOARD,
@@ -38,6 +42,30 @@ from .mqtt_util import async_announce_ha_online
 from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
+
+# Set once the installation-wide start-up notice has gone out.  Home Assistant
+# publishes ``homeassistant/status = online`` itself when its MQTT integration
+# starts, but a unit that was unreachable at that instant missed it, so the
+# integration repeats it once on ``EVENT_HOMEASSISTANT_STARTED``.  The topic is a
+# broadcast - every device family subscribes to it - so one publish covers every
+# entry; without this flag each config entry would send its own copy.
+_STARTUP_NOTICE_SENT: bool = False
+
+
+def _device_has_entities(hass: HomeAssistant, dev_id: str) -> bool:
+    """True when this device already owns entities on this installation.
+
+    The integration names every entity it creates ``{DOMAIN}_{dev_id}_{key}``
+    (see ``entity_gate.async_add_gated_entities``), so the registry can answer
+    "has this device ever been given entities here" without touching the device
+    registry.  Used to decide whether a setup is a *first* creation - the second
+    of the two occasions that justify an online notice.
+    """
+    registry = er.async_get(hass)
+    prefix = f"{DOMAIN}_{dev_id}_"
+    return any(
+        entry.unique_id.startswith(prefix) for entry in registry.entities.values()
+    )
 
 
 async def async_setup_inverter_entry(
@@ -91,16 +119,51 @@ async def async_setup_inverter_entry(
     )
     _maybe_prune()
 
-    # Both subscriptions above are in place, so the device's answer to the
-    # online notice lands on a listener instead of bouncing off an unsubscribed
-    # topic.  See ``mqtt_util.async_announce_ha_online``: without this a unit
-    # that was asleep when Home Assistant's own MQTT start notice went out stays
-    # silent for the rest of the process.
+    # 「HA 上线」has exactly two triggers now:
     #
-    # ``force`` because a setup is exactly the case the debounce must not swallow:
-    # the entry was just reloaded after an options change, and the device has to
-    # hear that Home Assistant is here.
-    await async_announce_ha_online(hass, dev_id, force=True)
+    #   1. Home Assistant finishing its own start-up - installation-wide, once,
+    #      regardless of which device or how many entities there are, and
+    #   2. this device getting entities here for the very first time, when that
+    #      happens *after* Home Assistant is already running (a new entry, or a
+    #      re-added one).
+    #
+    # A plain reconnect, an options reload or a second setup of an already known
+    # device sends nothing.  What keeps the entity set in step with the device is
+    # not this notice but the ``attributes`` handshake: every time the unit links
+    # up it announces itself there, and ``_handle_attributes`` answers *that*
+    # with the notice, which is what makes the firmware re-declare its topic set
+    # for the new connection.  Repeating it on every reload only cost the unit a
+    # needless full re-registration.
+    #
+    # Both subscriptions above are already in place, so the device's answer lands
+    # on a listener instead of bouncing off an unsubscribed topic.
+    first_entities = not _device_has_entities(hass, dev_id)
+
+    if hass.is_running:
+        # Already started: a setup here is a reload, a new entry or a re-add.
+        # Only a device that has never had entities justifies the notice - and
+        # this is exactly the "first entity creation" case, because setup has
+        # not created any yet.
+        if first_entities:
+            await async_announce_ha_online(hass, dev_id)
+    else:
+        # Still starting up.  The notice belongs to Home Assistant coming online,
+        # not to this entry, so it goes out once for the whole installation when
+        # start-up finishes - not once per inverter, and not per entity.
+        @callback
+        def _async_on_started(_event: Event) -> None:
+            global _STARTUP_NOTICE_SENT
+            if _STARTUP_NOTICE_SENT:
+                return
+            _STARTUP_NOTICE_SENT = True
+            hass.async_create_task(
+                async_announce_ha_online(hass, dev_id),
+                f"hoymiles announce HA startup for {dev_id}",
+            )
+
+        entry.async_on_unload(
+            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _async_on_started)
+        )
 
     # Re-publishes `power_ctrl` so the firmware's ~60 s lease stays in force.
     # It lives here rather than in the card, because a browser timer stops the
@@ -124,6 +187,7 @@ async def async_setup_inverter_entry(
     }
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
     # Seed the idle state now that the entities exist, so the card can tell
     # "never started" from "running" on the very first render.
     await keepalive.async_publish_initial_state()

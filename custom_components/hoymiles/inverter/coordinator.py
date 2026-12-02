@@ -511,19 +511,40 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @callback
     def _begin_connection(self) -> None:
-        """Forget everything the previous connection proved, and say so.
+        """Forget the state topics the previous connection proved, and say so.
 
-        Called the moment the device announces itself on a new connection.  What
-        it publishes live from now on is the whole truth; the retained history
-        the broker replayed to us - possibly from a different firmware build, or
-        from a unit that linked over MQTTS - must no longer grant any entity.
-        Both halves are cleared, so an empty set means exactly "this connection
-        has not published this yet"; the burst the online notice triggers is what
-        fills them back in.
+        Called the moment the device announces itself on a new connection.
+
+        **Only ``_observed`` is cleared, and ``_declared`` is deliberately kept.**
+        That is not an oversight - the two halves have different lifetimes on the
+        wire, and treating them the same costs real entities.
+
+        ``_observed`` comes from state topics (``quick/state``, ``device/state``,
+        ...), which every unit re-publishes continuously: a second or two after
+        this call the set is back to exactly what the device is currently
+        sending.  Clearing it is free, and it is what makes a feature that
+        *stopped* being published fall out of the entity set.
+
+        ``_declared`` comes from discovery configs, and those are only published
+        in the connect burst.  Measured on four units, the burst is *not* one
+        block on one side of ``attributes``: ``switch/<dev>/config`` arrives
+        ~0.2 s **before** it and is never re-published afterwards, while
+        ``number`` / ``select`` / ``button`` configs arrive **after** it.  The
+        multi phase output limit (``number/<dev>/phase_output_power``) is the same
+        shape and has no state topic at all, so its discovery object is the only
+        evidence it will ever have.  Clearing ``_declared`` here therefore erased
+        a capability the device does publish and never repeated, and the entity
+        gate then deleted the three phase numbers after the settle window -
+        which destroys their long-term statistics irrecoverably.
+
+        So a live discovery config counts as this connection's declaration
+        wherever it lands in the burst.  What actually stops a pre-``attributes``
+        object from being shown is the *retained config* being pruned off the
+        broker - see ``FirmwareDiscoveryPatcher._on_attributes_message``, which
+        resets the keep-set on exactly this marker.
         """
         self.session += 1
         self._observed.clear()
-        self._declared.clear()
         self._connection_announced = True
         _LOGGER.warning(
             "Hoymiles %s announced a new connection (session %d); its entities "
