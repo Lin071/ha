@@ -161,9 +161,28 @@ async def async_setup_inverter_entry(
                 f"hoymiles announce HA startup for {dev_id}",
             )
 
-        entry.async_on_unload(
-            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _async_on_started)
+        # ``async_listen_once`` unsubscribes itself the moment the event fires,
+        # so unloading the entry afterwards would unsubscribe a listener that is
+        # already gone - Home Assistant logs that as "Unable to remove unknown
+        # job listener" at ERROR level.  The flag keeps the unload a no-op once
+        # the event has done the work itself.
+        fired = [False]
+
+        @callback
+        def _async_on_started_guarded(event: Event) -> None:
+            fired[0] = True
+            _async_on_started(event)
+
+        unsub_started = hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STARTED, _async_on_started_guarded
         )
+
+        @callback
+        def _cancel_started_listener() -> None:
+            if not fired[0]:
+                unsub_started()
+
+        entry.async_on_unload(_cancel_started_listener)
 
     # Re-publishes `power_ctrl` so the firmware's ~60 s lease stays in force.
     # It lives here rather than in the card, because a browser timer stops the
