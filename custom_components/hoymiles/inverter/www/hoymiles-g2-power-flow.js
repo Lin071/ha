@@ -3559,6 +3559,16 @@ function _hmPowerFlowRegister() {
       const merged = d.meter === false;
       const showPlug = present(d.smartPlug) && d.plug !== false;
 
+      /* Folded *before* the route list, because the 负载 connector needs to
+         know about it: the streak that used to run on that branch is the
+         motion of the watts that have just been handed to 光伏, and leaving it
+         running would animate one flow on two wires.  See `loadFolded` on
+         `_nodes` for the other half of the decision. */
+      const foldedLoad = this._isInverterSystem()
+        && !merged
+        && present(d.load)
+        && num(d.load) < -FOLD_DEAD_BAND;
+
       const routes = [
         { id: "pv", d: g.pvRoute, power: d.pv,
           color: COLORS.pv, reverse: num(d.pv) < 0,
@@ -3581,7 +3591,12 @@ function _hmPowerFlowRegister() {
            it is a terminal of the installation, not a value.  See `merged`. */
         ...(merged ? [] : [{ id: "load", d: g.loadRoute, power: d.load,
           color: COLORS.load, reverse: num(d.load) >= 0,
-          stage: stageRight(num(d.load) >= 0) }]),
+          stage: stageRight(num(d.load) >= 0),
+          /* Exporting: the energy runs *out* of the house, so this wire is not
+             where the production it reports travels - 光伏 carries it.  The
+             connector stays, dark and unlit, the way a branch the unit cannot
+             measure is drawn. */
+          beam: !foldedLoad }]),
         ...(showPlug ? [{ id: "plug", d: g.plugRoute, power: d.smartPlug,
           color: COLORS.sp, reverse: num(d.smartPlug) >= 0,
           stage: stageRight(num(d.smartPlug) >= 0) }] : []),
@@ -3636,8 +3651,9 @@ function _hmPowerFlowRegister() {
          installation was producing most, which read as "this unit has no load
          output" rather than as "the load is being served from elsewhere".
          Because the watts moved, the 负载 node stops printing them (see
-         `loadFolded` in `_nodes`) - the ring and the caption stay, the figure
-         goes blank.
+         `loadFolded` in `_nodes`), goes dim, and its connector stops carrying a
+         streak - see the `beam` flag on the 负载 route above.  The connector and
+         the caption stay, the figure and the motion go.
          `trunk` is deliberately left alone: it is the energy gathering *at the
          junction*, and the folded watts came from outside the system, so
          counting them there too would double them a second time.
@@ -3653,10 +3669,6 @@ function _hmPowerFlowRegister() {
          A unit **without a meter** never folds: `sys_load_p` on such a unit is
          not a measurement of the house at all, and the 负载 branch it would be
          folded from is not drawn.  See `merged`. */
-      const foldedLoad = this._isInverterSystem()
-        && !merged
-        && present(d.load)
-        && num(d.load) < -FOLD_DEAD_BAND;
       const pvValue = foldedLoad ? num(d.pv) + Math.abs(num(d.load)) : d.pv;
 
       const edges = routes.map((r) => `
@@ -3901,11 +3913,12 @@ function _hmPowerFlowRegister() {
            `sys_plug_p` was 70.7 W and `sys_load_p` was -167.1 W, so the reader
            could only conclude the system was producing 405 W).  The node keeps
            its icon and its caption - 负载 is still a terminal of the
-           installation - and drops the figure, the same `—` an unreported
-           branch already shows.  The ring stays lit by `d.load`, because
-           energy *is* moving through this branch; it is the number that moved
-           elsewhere, not the branch that went idle. */
-        node(NODE_COL_M, geo.rowBot, "load", working(d.load),
+           installation - but it goes **dim**, the same unlit artwork an
+           unreported branch already uses: the flow on this wire is the fold's
+           own watts, and lighting a second terminal for it would draw the
+           export twice.  The caption stays legible so the schematic does not
+           appear to lose a node. */
+        node(NODE_COL_M, geo.rowBot, "load", working(d.load) && !opts.loadFolded,
           opts.loadFolded ? "—" : reading(d.load), t("Load", "负载"));
       }
       /* The smart socket is hardware, so it is drawn only when the installation
