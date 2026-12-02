@@ -123,6 +123,15 @@ def ws_device_info(
     The coordinator keeps those flags (they describe the hardware, not a
     reading) and remembers them across restarts, so this command answers even
     for a device that has been switched off for days.
+
+    ``heat_mode`` / ``fan_mode`` are here for the same reason and not as
+    readings: they are the mode a **command** will act on, and "unknown" is not a
+    truthful answer for them.  The firmware publishes ``event/state`` as a full
+    snapshot with ``retain=1`` and forces one out right after every subscribe -
+    so the broker always holds the last mode, and the coordinator already has it
+    in memory.  Only Home Assistant's ``available`` gate hides it, by replacing
+    the select entity with ``unavailable`` once the unit goes quiet.  The Control
+    page therefore prefers this value over its own default.
     """
     coordinator = _coordinator(hass, msg["dev_id"])
     patcher = _patcher(hass, msg["dev_id"])
@@ -132,6 +141,10 @@ def ws_device_info(
             "known": False,
         })
         return
+    event = coordinator.event
+    heat = event.get("heat")
+    heat = heat if isinstance(heat, dict) else {}
+    fan_mode = event.get("fan_mode")
     connection.send_result(msg["id"], {
         "dev_id": msg["dev_id"],
         "known": True,
@@ -141,6 +154,11 @@ def ws_device_info(
         "has_meter": coordinator.has_meter,
         "has_pv2": coordinator.has_pv2,
         "has_plug": coordinator.has_plug,
+        # The last reported picker positions.  `None` (not `""`) means the unit
+        # has genuinely never reported them, which is what lets the card fall
+        # back to its own default instead of inventing a mode.
+        "heat_mode": heat.get("mode") if isinstance(heat.get("mode"), str) else None,
+        "fan_mode": fan_mode if isinstance(fan_mode, str) else None,
         # What the Control page may draw: the topics this unit published *fresh*
         # around its last ``attributes`` message.  Retained payloads do not
         # count, which is what keeps the cards of a profile the unit has left
