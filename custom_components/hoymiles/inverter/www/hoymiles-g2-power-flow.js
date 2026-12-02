@@ -2871,9 +2871,16 @@ function _hmPowerFlowRegister() {
      * most useful thing the corner can say, and hiding it behind an option
      * meant for decluttering would leave the header looking merely quiet while
      * every number in the drawing was stale.
+     *
+     * That badge belongs to the **Device** tab only.  The System tab is the
+     * installation-level drawing: it aggregates several units, one of which
+     * being away does not invalidate the page, and the corner already carries
+     * the role chip and the temperature there.  So an offline unit on System
+     * says nothing and simply leaves the corner to its neighbours - the
+     * per-unit verdict is what the Device tab is for.
      */
     _signal(d) {
-      if (this._deviceOffline()) {
+      if (this._deviceOffline() && !this._isInverterSystem()) {
         return html`
           <div class="signal off" title=${this._t("Device offline", "设备离线")}>
             ${this._untrusted(this._signalOff())}
