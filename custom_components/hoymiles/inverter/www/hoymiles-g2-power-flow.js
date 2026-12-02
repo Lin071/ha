@@ -3635,6 +3635,9 @@ function _hmPowerFlowRegister() {
          earlier revision did) made the 负载 terminal disappear exactly when the
          installation was producing most, which read as "this unit has no load
          output" rather than as "the load is being served from elsewhere".
+         Because the watts moved, the 负载 node stops printing them (see
+         `loadFolded` in `_nodes`) - the ring and the caption stay, the figure
+         goes blank.
          `trunk` is deliberately left alone: it is the energy gathering *at the
          junction*, and the folded watts came from outside the system, so
          counting them there too would double them a second time.
@@ -3675,6 +3678,14 @@ function _hmPowerFlowRegister() {
            a house that exports more than it generates shows a lit node rather
            than a dim, grey one carrying a healthy positive number. */
         pvValue,
+        /* Whether those folded watts were taken from 负载 and handed to 光伏.
+           The 负载 node prints no figure in that case: the number it would
+           print is the same power the 光伏 node already shows, and printing it
+           twice invites the reader to add the two up.  Passed in rather than
+           recomputed in `_nodes` for the same reason as `pvValue` - the node
+           and the figure it is hiding can never disagree about whether the
+           fold happened. */
+        loadFolded: foldedLoad,
         /* The figure the lumped 「电网&负载」 node prints on a unit without a
            meter - `sys_load_p` when there is one, the AC port otherwise.  Passed
            in rather than recomputed in `_nodes` so the node and its connector
@@ -3874,8 +3885,8 @@ function _hmPowerFlowRegister() {
          those watts are already credited to 光伏 (`_svgSystem` passes the
          combined figure as `opts.pvValue`) - but that is a change to a
          *number*, not a reason to take a terminal out of the schematic.  The
-         branch is part of the installation, so it stays, carrying its own
-         (negative) reading.
+         branch is part of the installation, so it stays - though its figure
+         goes blank, because that figure is the one thing the fold moved.
 
          Without a meter (`d.meter === false`) there is no 负载 ring at all: the
          lumped 「电网&负载」 node above *is* the house, and drawing a second ring
@@ -3883,8 +3894,19 @@ function _hmPowerFlowRegister() {
          cannot make.  The same condition removes the connector in `_svgSystem`,
          so the two layers stay in step. */
       if (d.meter !== false) {
+        /* `opts.loadFolded`: `_svgSystem` added |负载| to the 光伏 figure, so
+           that number is no longer this node's own reading - it *is* the 光伏
+           reading.  Printing it here a second time made one power appear twice
+           on the drawing (measured: 光伏 238 W beside 负载 167 W when
+           `sys_plug_p` was 70.7 W and `sys_load_p` was -167.1 W, so the reader
+           could only conclude the system was producing 405 W).  The node keeps
+           its icon and its caption - 负载 is still a terminal of the
+           installation - and drops the figure, the same `—` an unreported
+           branch already shows.  The ring stays lit by `d.load`, because
+           energy *is* moving through this branch; it is the number that moved
+           elsewhere, not the branch that went idle. */
         node(NODE_COL_M, geo.rowBot, "load", working(d.load),
-          reading(d.load), t("Load", "负载"));
+          opts.loadFolded ? "—" : reading(d.load), t("Load", "负载"));
       }
       /* The smart socket is hardware, so it is drawn only when the installation
          has one: `opts.plug` comes from `has_plug` (§32) plus a reported
