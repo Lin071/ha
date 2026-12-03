@@ -5,13 +5,24 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any
 
 from homeassistant.core import HomeAssistant
 
-from .const import DOMAIN
+from .const import DOMAIN, PAYLOAD_AVAILABLE, T_HA_STATUS
 
 _LOGGER = logging.getLogger(__name__)
+
+# The shortest gap between two online notices for one device, in seconds.  See
+# ``async_announce_ha_online``: the notice and the ``attributes`` announcement
+# answer each other, so without a floor a unit that re-announces on every round
+# could keep the two topics busy.  30 s is far longer than one connection's burst
+# and far shorter than any reconnect a user would notice as "late".
+ANNOUNCE_MIN_INTERVAL_SECONDS: float = 30.0
+
+# ``dev_id`` -> ``time.monotonic()`` of the last notice actually published.
+_ANNOUNCED_AT: dict[str, float] = {}
 
 try:  # pragma: no cover - depends on HA version
     from homeassistant.components import mqtt
@@ -66,6 +77,64 @@ async def async_publish(
     if mqtt is None:  # pragma: no cover
         raise RuntimeError("The MQTT integration is not available")
     await mqtt.async_publish(hass, topic_str, dumps(payload), qos, retain)
+
+
+async def async_announce_ha_online(
+    hass: HomeAssistant, dev_id: str, *, force: bool = False
+) -> None:
+    """Publish ``homeassistant/status = online`` so the device re-announces.
+
+    The firmware only rebuilds its discovery payloads - and re-publishes its own
+    MQTT/MQTTS topics for the current round - after it reads ``online`` on this
+    topic.  Home Assistant publishes that message once, when its MQTT
+    integration starts, which leaves a window: a unit that was asleep, or whose
+    broker session dropped, at that moment stays silent for the rest of the
+    process and the entities it would have re-registered never come back.
+
+    The integration therefore sends it twice: once per config-entry setup (a
+    startup, a reload and the options flow's re-run all close that window), and
+    again right after the device announces itself on ``attributes`` - the point
+    at which Home Assistant has just refreshed the entities it holds for this
+    unit.  The topic is a broadcast - every device family subscribes to it - so
+    the extra publish costs one packet per inverter and is harmless to units
+    that are already talking.
+
+    ``qos=1`` and ``retain=False`` as the protocol specifies.  Never raises: a
+    device that sleeps through this one is retried on the next setup, and
+    nothing about entity creation depends on it.
+
+    ``ANNOUNCE_MIN_INTERVAL_SECONDS`` debounces it per device.  A unit that
+    answers the notice by re-announcing on ``attributes`` would otherwise be
+    answered again, and the two topics could ping-pong.  A duplicate *is* cheap
+    for the device but not for the discovery patcher: every round makes it
+    re-examine and re-report its whole object set.  One notice per window is the
+    same request the protocol describes, so a reconnect inside the window is
+    already covered by the notice that just went out.
+    """
+    if not force:
+        now = time.monotonic()
+        last = _ANNOUNCED_AT.get(dev_id)
+        if last is not None and now - last < ANNOUNCE_MIN_INTERVAL_SECONDS:
+            _LOGGER.debug(
+                "Skipping the online notice for %s, one was just sent", dev_id
+            )
+            return
+        _ANNOUNCED_AT[dev_id] = now
+
+    try:
+        await async_publish(
+            hass, T_HA_STATUS, PAYLOAD_AVAILABLE, qos=1, retain=False
+        )
+        # WARNING rather than debug on purpose: this is the single message that
+        # decides whether a reconnected unit ever republishes its topics, and
+        # "the device came back but nothing appeared" is otherwise untraceable.
+        # It is debounced to at most one line per device per
+        # ``ANNOUNCE_MIN_INTERVAL_SECONDS``, so it never floods the log.
+        _LOGGER.warning("Announced Home Assistant online for %s", dev_id)
+    except Exception:  # noqa: BLE001 - never break a caller over a notification
+        _LOGGER.debug(
+            "Could not announce Home Assistant online for %s", dev_id, exc_info=True
+        )
 
 
 async def async_wait_for_message(

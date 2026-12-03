@@ -2572,6 +2572,18 @@ function _hmControlRegister() {
       const showReboot = this._config.show_reboot !== undefined
         ? this._config.show_reboot !== false
         : this._hasEntity("reboot", "button");
+      /* The power switch is the on/off control of the unit and is offered on
+         every family that declares `switch_ctrl` - which is all of them.  A
+         grid-tied micro inverter does answer `switch/<dev>/set`, so the row is
+         shown as soon as that entity exists.
+
+         It must NOT be blocked by SKU.  An earlier build removed the row here on
+         the assumption that 功率控制 0 W covered the same ground, but it does
+         not: `power_ctrl` is a power limit the firmware drops after ~60 s, while
+         this switch is the AC output relay itself.  Without the row there is
+         simply no way to turn the unit off from Home Assistant.  The PID check
+         that remains elsewhere is `showPhase`, which is a real hardware
+         difference. */
       const showSwitch = this._config.show_switch !== undefined
         ? this._config.show_switch !== false
         : this._hasEntity("switch", "switch");

@@ -2871,9 +2871,16 @@ function _hmPowerFlowRegister() {
      * most useful thing the corner can say, and hiding it behind an option
      * meant for decluttering would leave the header looking merely quiet while
      * every number in the drawing was stale.
+     *
+     * That badge belongs to the **Device** tab only.  The System tab is the
+     * installation-level drawing: it aggregates several units, one of which
+     * being away does not invalidate the page, and the corner already carries
+     * the role chip and the temperature there.  So an offline unit on System
+     * says nothing and simply leaves the corner to its neighbours - the
+     * per-unit verdict is what the Device tab is for.
      */
     _signal(d) {
-      if (this._deviceOffline()) {
+      if (this._deviceOffline() && !this._isInverterSystem()) {
         return html`
           <div class="signal off" title=${this._t("Device offline", "设备离线")}>
             ${this._untrusted(this._signalOff())}
@@ -3559,6 +3566,16 @@ function _hmPowerFlowRegister() {
       const merged = d.meter === false;
       const showPlug = present(d.smartPlug) && d.plug !== false;
 
+      /* Folded *before* the route list, because the 负载 connector needs to
+         know about it: the streak that used to run on that branch is the
+         motion of the watts that have just been handed to 光伏, and leaving it
+         running would animate one flow on two wires.  See `loadFolded` on
+         `_nodes` for the other half of the decision. */
+      const foldedLoad = this._isInverterSystem()
+        && !merged
+        && present(d.load)
+        && num(d.load) < -FOLD_DEAD_BAND;
+
       const routes = [
         { id: "pv", d: g.pvRoute, power: d.pv,
           color: COLORS.pv, reverse: num(d.pv) < 0,
@@ -3581,7 +3598,12 @@ function _hmPowerFlowRegister() {
            it is a terminal of the installation, not a value.  See `merged`. */
         ...(merged ? [] : [{ id: "load", d: g.loadRoute, power: d.load,
           color: COLORS.load, reverse: num(d.load) >= 0,
-          stage: stageRight(num(d.load) >= 0) }]),
+          stage: stageRight(num(d.load) >= 0),
+          /* Exporting: the energy runs *out* of the house, so this wire is not
+             where the production it reports travels - 光伏 carries it.  The
+             connector stays, dark and unlit, the way a branch the unit cannot
+             measure is drawn. */
+          beam: !foldedLoad }]),
         ...(showPlug ? [{ id: "plug", d: g.plugRoute, power: d.smartPlug,
           color: COLORS.sp, reverse: num(d.smartPlug) >= 0,
           stage: stageRight(num(d.smartPlug) >= 0) }] : []),
@@ -3635,6 +3657,10 @@ function _hmPowerFlowRegister() {
          earlier revision did) made the 负载 terminal disappear exactly when the
          installation was producing most, which read as "this unit has no load
          output" rather than as "the load is being served from elsewhere".
+         Because the watts moved, the 负载 node stops printing them (see
+         `loadFolded` in `_nodes`), goes dim, and its connector stops carrying a
+         streak - see the `beam` flag on the 负载 route above.  The connector and
+         the caption stay, the figure and the motion go.
          `trunk` is deliberately left alone: it is the energy gathering *at the
          junction*, and the folded watts came from outside the system, so
          counting them there too would double them a second time.
@@ -3650,10 +3676,6 @@ function _hmPowerFlowRegister() {
          A unit **without a meter** never folds: `sys_load_p` on such a unit is
          not a measurement of the house at all, and the 负载 branch it would be
          folded from is not drawn.  See `merged`. */
-      const foldedLoad = this._isInverterSystem()
-        && !merged
-        && present(d.load)
-        && num(d.load) < -FOLD_DEAD_BAND;
       const pvValue = foldedLoad ? num(d.pv) + Math.abs(num(d.load)) : d.pv;
 
       const edges = routes.map((r) => `
@@ -3675,6 +3697,14 @@ function _hmPowerFlowRegister() {
            a house that exports more than it generates shows a lit node rather
            than a dim, grey one carrying a healthy positive number. */
         pvValue,
+        /* Whether those folded watts were taken from 负载 and handed to 光伏.
+           The 负载 node prints no figure in that case: the number it would
+           print is the same power the 光伏 node already shows, and printing it
+           twice invites the reader to add the two up.  Passed in rather than
+           recomputed in `_nodes` for the same reason as `pvValue` - the node
+           and the figure it is hiding can never disagree about whether the
+           fold happened. */
+        loadFolded: foldedLoad,
         /* The figure the lumped 「电网&负载」 node prints on a unit without a
            meter - `sys_load_p` when there is one, the AC port otherwise.  Passed
            in rather than recomputed in `_nodes` so the node and its connector
@@ -3874,8 +3904,8 @@ function _hmPowerFlowRegister() {
          those watts are already credited to 光伏 (`_svgSystem` passes the
          combined figure as `opts.pvValue`) - but that is a change to a
          *number*, not a reason to take a terminal out of the schematic.  The
-         branch is part of the installation, so it stays, carrying its own
-         (negative) reading.
+         branch is part of the installation, so it stays - though its figure
+         goes blank, because that figure is the one thing the fold moved.
 
          Without a meter (`d.meter === false`) there is no 负载 ring at all: the
          lumped 「电网&负载」 node above *is* the house, and drawing a second ring
@@ -3883,8 +3913,20 @@ function _hmPowerFlowRegister() {
          cannot make.  The same condition removes the connector in `_svgSystem`,
          so the two layers stay in step. */
       if (d.meter !== false) {
-        node(NODE_COL_M, geo.rowBot, "load", working(d.load),
-          reading(d.load), t("Load", "负载"));
+        /* `opts.loadFolded`: `_svgSystem` added |负载| to the 光伏 figure, so
+           that number is no longer this node's own reading - it *is* the 光伏
+           reading.  Printing it here a second time made one power appear twice
+           on the drawing (measured: 光伏 238 W beside 负载 167 W when
+           `sys_plug_p` was 70.7 W and `sys_load_p` was -167.1 W, so the reader
+           could only conclude the system was producing 405 W).  The node keeps
+           its icon and its caption - 负载 is still a terminal of the
+           installation - but it goes **dim**, the same unlit artwork an
+           unreported branch already uses: the flow on this wire is the fold's
+           own watts, and lighting a second terminal for it would draw the
+           export twice.  The caption stays legible so the schematic does not
+           appear to lose a node. */
+        node(NODE_COL_M, geo.rowBot, "load", working(d.load) && !opts.loadFolded,
+          opts.loadFolded ? "—" : reading(d.load), t("Load", "负载"));
       }
       /* The smart socket is hardware, so it is drawn only when the installation
          has one: `opts.plug` comes from `has_plug` (§32) plus a reported

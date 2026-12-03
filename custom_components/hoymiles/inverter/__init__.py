@@ -18,7 +18,12 @@ from pathlib import Path
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STARTED,
+    EVENT_HOMEASSISTANT_STOP,
+)
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 
 from .const import (
     CONF_CREATE_DASHBOARD,
@@ -27,18 +32,40 @@ from .const import (
     FRONTEND_ASSETS,
     FRONTEND_IMAGES,
     FRONTEND_URL,
-    PAYLOAD_AVAILABLE,
     PLATFORMS,
     ROLE_MASTER,
-    T_HA_STATUS,
 )
 from .coordinator import HoymilesCoordinator
 from .discovery_override import FirmwareDiscoveryPatcher
 from .keepalive import PowerCtrlKeepAlive
-from .mqtt_util import async_publish
+from .mqtt_util import async_announce_ha_online
 from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
+
+# Set once the installation-wide start-up notice has gone out.  Home Assistant
+# publishes ``homeassistant/status = online`` itself when its MQTT integration
+# starts, but a unit that was unreachable at that instant missed it, so the
+# integration repeats it once on ``EVENT_HOMEASSISTANT_STARTED``.  The topic is a
+# broadcast - every device family subscribes to it - so one publish covers every
+# entry; without this flag each config entry would send its own copy.
+_STARTUP_NOTICE_SENT: bool = False
+
+
+def _device_has_entities(hass: HomeAssistant, dev_id: str) -> bool:
+    """True when this device already owns entities on this installation.
+
+    The integration names every entity it creates ``{DOMAIN}_{dev_id}_{key}``
+    (see ``entity_gate.async_add_gated_entities``), so the registry can answer
+    "has this device ever been given entities here" without touching the device
+    registry.  Used to decide whether a setup is a *first* creation - the second
+    of the two occasions that justify an online notice.
+    """
+    registry = er.async_get(hass)
+    prefix = f"{DOMAIN}_{dev_id}_"
+    return any(
+        entry.unique_id.startswith(prefix) for entry in registry.entities.values()
+    )
 
 
 async def async_setup_inverter_entry(
@@ -54,11 +81,11 @@ async def async_setup_inverter_entry(
     # registers itself comply with Home Assistant's per-domain schemas.  See
     # discovery_override.py for the list of patches; it is a no-op once the
     # firmware ships compliant payloads.
-    # Some capabilities have no ``supported_topics`` entry - the multi phase
-    # output limit only exists as its own discovery object - so the patcher
-    # reports what it sees and the coordinator merges it into the same set.  The
-    # callback is installed before the subscription starts, otherwise a retained
-    # config could arrive before anybody listens.
+    # Several capabilities have no state topic at all - the multi phase output
+    # limit only exists as its own discovery object - so the patcher reports what
+    # it sees live and the coordinator merges it into the same set.  The callback
+    # is installed before the subscription starts, otherwise a retained config
+    # could arrive before anybody listens.
     patcher = FirmwareDiscoveryPatcher(hass, dev_id)
     patcher.on_object = lambda name, present: (
         coordinator.add_capability(name) if present else None
@@ -81,12 +108,81 @@ async def async_setup_inverter_entry(
         patcher.async_schedule_prune(lambda: coordinator.session)
 
     entry.async_on_unload(coordinator.async_add_listener(_maybe_prune))
+    # ...and cancel it on both the entry unload and a Home Assistant stop: the
+    # unload hooks do not run on shutdown, so a prune still parked in its delay
+    # would be reported as "still running after final writes shutdown stage".
+    entry.async_on_unload(patcher.async_cancel_prune)
+    entry.async_on_unload(
+        hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP, lambda _event: patcher.async_cancel_prune()
+        )
+    )
     _maybe_prune()
 
-    # Both subscriptions above are in place, so the device's answer to the
-    # online notice lands on a listener instead of bouncing off an unsubscribed
-    # topic.
-    await _async_announce_ha_online(hass, dev_id)
+    # 「HA 上线」has exactly two triggers now:
+    #
+    #   1. Home Assistant finishing its own start-up - installation-wide, once,
+    #      regardless of which device or how many entities there are, and
+    #   2. this device getting entities here for the very first time, when that
+    #      happens *after* Home Assistant is already running (a new entry, or a
+    #      re-added one).
+    #
+    # A plain reconnect, an options reload or a second setup of an already known
+    # device sends nothing.  What keeps the entity set in step with the device is
+    # not this notice but the ``attributes`` handshake: every time the unit links
+    # up it announces itself there, and ``_handle_attributes`` answers *that*
+    # with the notice, which is what makes the firmware re-declare its topic set
+    # for the new connection.  Repeating it on every reload only cost the unit a
+    # needless full re-registration.
+    #
+    # Both subscriptions above are already in place, so the device's answer lands
+    # on a listener instead of bouncing off an unsubscribed topic.
+    first_entities = not _device_has_entities(hass, dev_id)
+
+    if hass.is_running:
+        # Already started: a setup here is a reload, a new entry or a re-add.
+        # Only a device that has never had entities justifies the notice - and
+        # this is exactly the "first entity creation" case, because setup has
+        # not created any yet.
+        if first_entities:
+            await async_announce_ha_online(hass, dev_id)
+    else:
+        # Still starting up.  The notice belongs to Home Assistant coming online,
+        # not to this entry, so it goes out once for the whole installation when
+        # start-up finishes - not once per inverter, and not per entity.
+        @callback
+        def _async_on_started(_event: Event) -> None:
+            global _STARTUP_NOTICE_SENT
+            if _STARTUP_NOTICE_SENT:
+                return
+            _STARTUP_NOTICE_SENT = True
+            hass.async_create_task(
+                async_announce_ha_online(hass, dev_id),
+                f"hoymiles announce HA startup for {dev_id}",
+            )
+
+        # ``async_listen_once`` unsubscribes itself the moment the event fires,
+        # so unloading the entry afterwards would unsubscribe a listener that is
+        # already gone - Home Assistant logs that as "Unable to remove unknown
+        # job listener" at ERROR level.  The flag keeps the unload a no-op once
+        # the event has done the work itself.
+        fired = [False]
+
+        @callback
+        def _async_on_started_guarded(event: Event) -> None:
+            fired[0] = True
+            _async_on_started(event)
+
+        unsub_started = hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STARTED, _async_on_started_guarded
+        )
+
+        @callback
+        def _cancel_started_listener() -> None:
+            if not fired[0]:
+                unsub_started()
+
+        entry.async_on_unload(_cancel_started_listener)
 
     # Re-publishes `power_ctrl` so the firmware's ~60 s lease stays in force.
     # It lives here rather than in the card, because a browser timer stops the
@@ -110,6 +206,7 @@ async def async_setup_inverter_entry(
     }
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
     # Seed the idle state now that the entities exist, so the card can tell
     # "never started" from "running" on the very first render.
     await keepalive.async_publish_initial_state()
@@ -140,36 +237,6 @@ async def async_setup_inverter_entry(
     return True
 
 
-async def _async_announce_ha_online(hass: HomeAssistant, dev_id: str) -> None:
-    """Publish ``homeassistant/status = online`` so the device re-announces.
-
-    The firmware only rebuilds its discovery payloads - and re-publishes its own
-    MQTT/MQTTS topics for the current round - after it reads ``online`` on this
-    topic.  Home Assistant publishes that message once, when its MQTT
-    integration starts, which leaves a window: a unit that was asleep, or whose
-    broker session dropped, at that moment stays silent for the rest of the
-    process and the entities it would have re-registered never come back.
-
-    Sending it again on every config-entry setup (startup, reload, and the
-    options flow's re-run) closes that window.  The topic is a broadcast - every
-    device family subscribes to it - so the extra publish costs one packet per
-    inverter and is harmless to units that are already talking.
-
-    ``qos=1`` and ``retain=False`` as the protocol specifies.  Never raises: a
-    device that sleeps through this one is retried on the next setup, and
-    nothing about entity creation depends on it.
-    """
-    try:
-        await async_publish(
-            hass, T_HA_STATUS, PAYLOAD_AVAILABLE, qos=1, retain=False
-        )
-        _LOGGER.debug("Announced Home Assistant online for %s", dev_id)
-    except Exception:  # noqa: BLE001 - never break setup over a notification
-        _LOGGER.debug(
-            "Could not announce Home Assistant online for %s", dev_id, exc_info=True
-        )
-
-
 @callback
 def _async_track_role(
     hass: HomeAssistant,
@@ -185,21 +252,13 @@ def _async_track_role(
     adds no traffic.  The listener is removed with the config entry, and the last
     applied role is remembered in ``lovelace`` - so this is normally a no-op.
 
-    The other job here is the online notice.  A unit that has just been promoted
-    to master is the one that has to publish the system-wide topics (the meter
-    readings, the combined port totals), and it only rebuilds them after it
-    reads ``online`` on ``homeassistant/status`` - see
-    ``_async_announce_ha_online``.  Home Assistant's own birth message fires when
-    the MQTT integration connects, which is precisely *not* when a master is
-    promoted: the promotion happens mid-run, when the old master drops out.  So
-    the promotion itself is the trigger, and the notice is sent once per
-    transition into ``master``.
-
-    Exactly once, not once per message: ``event/state`` is republished on the
-    device's own schedule, so the role is compared against the last one that
-    actually changed (``last``), and the announce is additionally gated on the
-    new role being ``master`` - a slave or a stand-alone unit is never told to
-    announce again, and a master that keeps repeating ``master`` announces once.
+    A promotion to ``master`` also re-sends the online notice.  The role is what
+    decides which discovery objects the firmware publishes at all (``power_ctrl``,
+    ``output_power`` and the phase objects are master-only), so a unit that has
+    just been promoted has topics it did not have a minute ago - and nothing it
+    publishes on its own tells it to register them.  ``homeassistant/status =
+    online`` is exactly that request, and it is the same notice
+    ``HoymilesCoordinator._handle_attributes`` sends on every reconnect.
 
     The whole body is guarded: a Lovelace internals change must never be able to
     raise inside a coordinator callback, which would be logged against the
@@ -214,9 +273,11 @@ def _async_track_role(
             if role == last[0]:
                 return
             last[0] = role
-            if role == ROLE_MASTER:
-                hass.async_create_task(_async_announce_ha_online(hass, dev_id))
             hass.async_create_task(lovelace.async_sync_role(hass, dev_id, role))
+            if role == ROLE_MASTER:
+                hass.async_create_task(
+                    async_announce_ha_online(hass, dev_id, force=True)
+                )
         except Exception:  # noqa: BLE001 - never break the state update
             _LOGGER.debug("Role listener failed for %s", dev_id, exc_info=True)
 

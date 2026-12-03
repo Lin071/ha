@@ -367,8 +367,26 @@ _ROLE_SYSTEM_KEY = "g2_role_system_view"
 #                  one id - which is exactly the shape such a dashboard still
 #                  has.  See :func:`_async_upgrade_layout` and
 #                  :func:`_migrate_energy_growth`
+#   40             the power switch is gone from a micro inverter's Control
+#                  card.  The firmware declares ``switch_ctrl`` on every model,
+#                  so the card's entity test kept rendering a 设备开关 row whose
+#                  only effect was to toggle the AC output relay - a control
+#                  功率控制 already provides (0 W).  The card now removes the row
+#                  by SKU (``INVERTER_PIDS``), and this revision stamps
+#                  ``show_switch: False`` into the stored card so the intent
+#                  survives a restart and a stale registry row cannot undo it.
+#                  See :func:`_migrate_control_cards`.
+#   41             revision 40's switch removal is REVERSED.  The premise was
+#                  wrong: ``power_ctrl`` is a power *limit* the firmware drops
+#                  after ~60 s, while ``switch/<dev>/set`` drives the AC output
+#                  relay - the actual on/off control.  With the row gone there
+#                  was no way to switch a micro inverter off from Home
+#                  Assistant at all.  The card no longer vetoes the row by SKU,
+#                  the generator no longer writes ``show_switch``, and
+#                  :func:`_migrate_control_cards` drops the stale pin from a
+#                  stored card.
 _LAYOUT_KEY = "g2_layout"
-_LAYOUT_VERSION = 39
+_LAYOUT_VERSION = 41
 
 # The view titles an earlier release wrote.  Used together with the absence of
 # ``icon`` / ``max_columns`` as the fingerprint of an untouched old dashboard, so
@@ -1864,7 +1882,7 @@ async def _async_upgrade_layout(
 
 
 def _migrate_control_cards(config: dict[str, Any], dev_id: str) -> bool:
-    """Drop the TOU plan row from a micro inverter's Control card.
+    """Drop the rows a micro inverter's Control card cannot drive.
 
     An earlier release created the ``tou_*`` entities on every model, so the
     Control card of a micro inverter grew a "Get TOU plan" row - a button that
@@ -1875,9 +1893,16 @@ def _migrate_control_cards(config: dict[str, Any], dev_id: str) -> bool:
     :func:`_build_views` from regenerating them.
 
     Only a card that really is the inverter layout is touched: the storage unit
-    keeps its TOU editor, and its Control card is left byte-for-byte alone.  A
-    dashboard where the row was re-enabled by hand is not overridden either - the
-    key is only written where it is still absent.
+    keeps its TOU editor and its power switch, and its Control card is left
+    byte-for-byte alone.  A dashboard where a row was re-enabled by hand is not
+    overridden either - each key is only written where it is still absent.
+
+    The power switch is the *opposite* case and is restored here.  Revision 40
+    pinned ``show_switch: False`` into the stored card on the assumption that
+    功率控制 0 W replaced it, which it does not: ``power_ctrl`` is a power limit
+    the firmware drops after ~60 s, while ``switch/<dev>/set`` drives the AC
+    output relay.  That pin is removed (see ``_LAYOUT_VERSION`` 41), so the card's
+    entity test decides again, exactly as it does on a fresh install.
 
     The ``entities.output_power`` pin an older release wrote is removed here as
     well, for the same reason it is no longer generated: ``number.<dev>`` is
@@ -1906,10 +1931,23 @@ def _migrate_control_cards(config: dict[str, Any], dev_id: str) -> bool:
             else:
                 card.pop("entities", None)
             changed = True
-        if "show_tou" in card:
-            continue
-        card["show_tou"] = False
-        changed = True
+        if "show_tou" not in card:
+            card["show_tou"] = False
+            changed = True
+        # ``show_switch: False`` was revision 40's decision and is reversed here:
+        # a micro inverter does answer ``switch/<dev>/set``, so removing the row
+        # left the unit with no way to be switched off from Home Assistant -
+        # ``power_ctrl`` is a ~60 s lease on the power *limit*, not the AC output
+        # relay.  The pin is dropped from the stored card so the entity test
+        # decides again, which is what the generator writes for a fresh install.
+        #
+        # A typed ``False`` cannot be told apart from the one this integration
+        # wrote, so both are removed; the card still defaults the row to on and
+        # the user can set ``show_switch: false`` again from the dashboard editor
+        # if they really want it gone.
+        if card.get("show_switch") is False:
+            card.pop("show_switch", None)
+            changed = True
 
     return changed
 
@@ -4652,17 +4690,22 @@ def _build_inverter_views(
                             "type": "custom:hoymiles-g2-control",
                             "dev_id": dev_id,
                             "subtitle": False,
-                            # A micro inverter has no time-of-use feature: its
-                            # retained `attributes` inventory carries no
-                            # `tou_get` (verified live - alarm_state,
-                            # device_state, ems_mode, factory_reset,
-                            # output_power, power_ctrl, quick_state, reboot,
-                            # reset_ble_pin_code, switch_ctrl), and the firmware
-                            # never publishes a `tou_*` topic. The row is
+                            # A micro inverter has no time-of-use feature: the
+                            # firmware never publishes a `tou_*` topic and never
+                            # declares a TOU capability, so nothing on the page
+                            # would be backed by a live topic. The row is
                             # switched off explicitly instead of relying on the
                             # entity being absent, so a registry row left over
                             # from an older build cannot bring the button back.
                             "show_tou": False,
+                            # The power switch is the on/off control of the unit
+                            # and is generated normally: a grid-tied micro
+                            # inverter declares `switch_ctrl` too, and rev. 40 -
+                            # which pinned `show_switch: False` here - left no way
+                            # to power the unit down from Home Assistant.  See
+                            # `_migrate_control_cards`, which removes that stale
+                            # pin from a stored dashboard.
+                            #
                             # No ``entities`` pin here, deliberately. Both
                             # `power_ctrl` and `output_power` are plain `number`
                             # entities and the firmware names them all after the
@@ -4838,15 +4881,16 @@ def _build_storage_views(dev_id: str, model: str = "") -> list[dict[str, Any]]:
                             "dev_id": dev_id,
                             "subtitle": False,
                             # Protocol §29 declares the factory-reset command for
-                            # HiFlow / HiFlow Pro only, and a storage unit's
-                            # retained `attributes` inventory carries no
-                            # `factory_reset` entry. The card reaches the same
-                            # conclusion from the product id on its own; this is
-                            # written out so the intent survives a look at the
+                            # HiFlow / HiFlow Pro only, and a storage unit never
+                            # publishes the `factory_reset` discovery object, so
+                            # no entity would exist to drive. The card reaches the
+                            # same conclusion from the product id on its own; this
+                            # is written out so the intent survives a look at the
                             # generated dashboard.
                             "show_factory_reset": False,
-                            # Same reasoning for protocol §31 (BLE PIN reset) -
-                            # a storage unit declares `reset_ble_pin_code` neither.
+                            # Same reasoning for protocol §31 (BLE PIN reset) - a
+                            # storage unit does not publish `reset_ble_pin_code`
+                            # either.
                             "show_ble_pin_reset": False,
                         }
                     ),
